@@ -4,6 +4,9 @@
 #include "llama.h"
 
 #include <clocale>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <algorithm>
 
@@ -26,6 +29,44 @@ static std::vector<std::string> split_lines(const std::string & s, const std::st
 
     return lines;
 }
+
+// LLAMA_EMBD_PRINT_BUFFERED (default 1): the raw/array/json output is formatted
+// into one string and logged once. One LOG() per value and separator (about a
+// million calls for 512 x 2560 per-token output) took 1.5-3.5 s; 0 = per value.
+struct embd_printer {
+    bool buffered = true;
+    std::string s;
+
+    embd_printer() {
+        const char * v = getenv("LLAMA_EMBD_PRINT_BUFFERED");
+        buffered = v == nullptr || atoi(v) != 0;
+    }
+
+    void operator()(const char * fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        if (!buffered) {
+            char tmp[256];
+            vsnprintf(tmp, sizeof(tmp), fmt, ap);
+            va_end(ap);
+            LOG("%s", tmp);
+            return;
+        }
+        char tmp[256];
+        const int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            s.append(tmp, std::min<size_t>((size_t) n, sizeof(tmp) - 1));
+        }
+    }
+
+    void flush() {
+        if (!s.empty()) {
+            LOG("%s", s.c_str());
+            s.clear();
+        }
+    }
+};
 
 static void batch_add_seq(llama_batch & batch, const std::vector<int32_t> & tokens, llama_seq_id seq_id) {
     size_t n_tokens = tokens.size();
@@ -82,16 +123,18 @@ static void print_raw_embeddings(const float * emb,
     const bool is_rank = (pooling_type == LLAMA_POOLING_TYPE_RANK);
     const int cols = is_rank ? std::min<int>(n_embd, (int) n_cls_out) : n_embd;
 
+    embd_printer out;
     for (int j = 0; j < n_embd_count; ++j) {
         for (int i = 0; i < cols; ++i) {
             if (embd_normalize == 0) {
-                LOG("%1.0f%s", emb[j * n_embd + i], (i + 1 < cols ? " " : ""));
+                out("%1.0f%s", emb[j * n_embd + i], (i + 1 < cols ? " " : ""));
             } else {
-                LOG("%1.7f%s", emb[j * n_embd + i], (i + 1 < cols ? " " : ""));
+                out("%1.7f%s", emb[j * n_embd + i], (i + 1 < cols ? " " : ""));
             }
         }
-        LOG("\n");
+        out("\n");
     }
+    out.flush();
 }
 
 int main(int argc, char ** argv) {
@@ -365,40 +408,42 @@ int main(int argc, char ** argv) {
 
     if (params.embd_out == "json" || params.embd_out == "json+" || params.embd_out == "array") {
         const bool notArray = params.embd_out != "array";
+        embd_printer out;
 
-        LOG(notArray ? "{\n  \"object\": \"list\",\n  \"data\": [\n" : "[");
+        out(notArray ? "{\n  \"object\": \"list\",\n  \"data\": [\n" : "[");
         for (int j = 0;;) { // at least one iteration (one prompt)
-            if (notArray) LOG("    {\n      \"object\": \"embedding\",\n      \"index\": %d,\n      \"embedding\": ",j);
-            LOG("[");
+            if (notArray) out("    {\n      \"object\": \"embedding\",\n      \"index\": %d,\n      \"embedding\": ",j);
+            out("[");
             for (int i = 0;;) { // at least one iteration (n_embd > 0)
-                LOG(params.embd_normalize == 0 ? "%1.0f" : "%1.7f", emb[j * n_embd_out + i]);
+                out(params.embd_normalize == 0 ? "%1.0f" : "%1.7f", emb[j * n_embd_out + i]);
                 i++;
-                if (i < n_embd_out) LOG(","); else break;
+                if (i < n_embd_out) out(","); else break;
             }
-            LOG(notArray ? "]\n    }" : "]");
+            out(notArray ? "]\n    }" : "]");
             j++;
-            if (j < n_embd_count) LOG(notArray ? ",\n" : ","); else break;
+            if (j < n_embd_count) out(notArray ? ",\n" : ","); else break;
         }
-        LOG(notArray ? "\n  ]" : "]\n");
+        out(notArray ? "\n  ]" : "]\n");
 
         if (params.embd_out == "json+" && n_prompts > 1) {
-            LOG(",\n  \"cosineSimilarity\": [\n");
+            out(",\n  \"cosineSimilarity\": [\n");
             for (int i = 0;;) { // at least two iteration (n_embd_count > 1)
-                LOG("    [");
+                out("    [");
                 for (int j = 0;;) { // at least two iteration (n_embd_count > 1)
                     float sim = common_embd_similarity_cos(emb + i * n_embd_out, emb + j * n_embd_out, n_embd_out);
-                    LOG("%6.2f", sim);
+                    out("%6.2f", sim);
                     j++;
-                    if (j < n_embd_count) LOG(", "); else break;
+                    if (j < n_embd_count) out(", "); else break;
                 }
-                LOG(" ]");
+                out(" ]");
                 i++;
-                if (i < n_embd_count) LOG(",\n"); else break;
+                if (i < n_embd_count) out(",\n"); else break;
             }
-            LOG("\n  ]");
+            out("\n  ]");
         }
 
-        if (notArray) LOG("\n}\n");
+        if (notArray) out("\n}\n");
+        out.flush();
     } else if (params.embd_out == "raw") {
         print_raw_embeddings(emb, n_embd_count, n_embd_out, model, pooling_type, params.embd_normalize);
     }
