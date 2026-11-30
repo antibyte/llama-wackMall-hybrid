@@ -3501,6 +3501,14 @@ void ggml_moe_cold_set_act(
     }
 }
 
+void ggml_moe_cold_set_swiglu_limit(
+        struct ggml_tensor  * cold,
+        float                 limit) {
+    GGML_ASSERT(cold->op == GGML_OP_MOE_COLD);
+    GGML_ASSERT(limit >= 0.0f);
+    memcpy(&cold->op_params[4], &limit, sizeof(float));
+}
+
 // ggml_moe_count
 
 struct ggml_tensor * ggml_moe_count(

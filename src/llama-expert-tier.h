@@ -175,11 +175,12 @@ bool cold_first_enabled();
 
 // act/beta/linear_beta/gate_up_scale: see ggml_moe_cold_set_act (0: the
 // op's default, SiLU for separate gate/up and GELU for a merged tensor)
+// swiglu_limit: see ggml_moe_cold_set_swiglu_limit (0: none)
 ggml_tensor * end_moe_cold(ggml_context * ctx,
         ggml_tensor * gate_w, ggml_tensor * up_w, ggml_tensor * down_w,
         ggml_tensor * x, ggml_tensor * ids,
         int act = 0, float beta = 0.0f, float linear_beta = 0.0f,
-        ggml_tensor * gate_up_scale = nullptr);
+        ggml_tensor * gate_up_scale = nullptr, float swiglu_limit = 0.0f);
 
 // Number of predicted next-layer experts to read ahead, 0 when disabled, the
 // tier is inactive, or n_tokens is above LLAMA_EXPERT_PAGE_PREFETCH_MAX_TOKENS

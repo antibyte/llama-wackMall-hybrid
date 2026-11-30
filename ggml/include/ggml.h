@@ -1536,6 +1536,13 @@ extern "C" {
             float                 linear_beta,
             struct ggml_tensor  * gate_up_scale);
 
+    // SwiGLU limit of a ggml_moe_cold node with the SiLU activation: up is
+    // clamped to [-limit, limit] and silu(gate) to at most limit before the
+    // product (swiglu_clamp_exp of build_moe_ffn). 0 (the default): no limit.
+    GGML_API void ggml_moe_cold_set_swiglu_limit(
+            struct ggml_tensor  * cold,
+            float                 limit);
+
     // count-only sibling of ggml_moe_cold for large batches (prompt
     // harvesting): increments counts per selection and returns a scalar
     // f32 tensor holding 0.0f (reference it to keep the op in the graph)

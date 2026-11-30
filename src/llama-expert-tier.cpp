@@ -3084,7 +3084,7 @@ bool cold_first_enabled() {
 ggml_tensor * end_moe_cold(ggml_context * ctx,
         ggml_tensor * gate_w, ggml_tensor * up_w, ggml_tensor * down_w,
         ggml_tensor * x, ggml_tensor * ids,
-        int act, float beta, float linear_beta, ggml_tensor * gate_up_scale) {
+        int act, float beta, float linear_beta, ggml_tensor * gate_up_scale, float swiglu_limit) {
     if (!g_hot_only) {
         return nullptr;
     }
@@ -3094,6 +3094,9 @@ ggml_tensor * end_moe_cold(ggml_context * ctx,
     result->op_params[0] = sd.il;
     if (act != 0 || gate_up_scale) {
         ggml_moe_cold_set_act(result, (enum ggml_moe_cold_act) act, beta, linear_beta, gate_up_scale);
+    }
+    if (swiglu_limit > 0.0f) {
+        ggml_moe_cold_set_swiglu_limit(result, swiglu_limit);
     }
     return result;
 }

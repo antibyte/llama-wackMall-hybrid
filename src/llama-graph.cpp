@@ -2345,7 +2345,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * uw = up_exps   ? up_exps   : gate_up_exps;
     // the cold op applies SITU and a merged gate_up tensor's per-expert scale itself
     const bool gate_up_scaled = gate_up_exps && up_exps_s && !gate_exps_s;
+    // SwiGLU limit (swiglu_clamp_exp): the cold op clamps like the SILU branch below;
+    // DeepSeek4 clamps the gate before the SiLU, which the cold op does not do
+    const float cold_swiglu_limit = (type_op == LLM_FFN_SILU && gate_exps && il >= 0) ? hparams.swiglu_clamp_exp[il] : 0.0f;
     const bool cold_ok = !weight_before_ffn && gw && uw && down_exps &&
+        !(cold_swiglu_limit > 1e-6f && arch == LLM_ARCH_DEEPSEEK4) &&
         !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
         (!up_exps_s || gate_up_scaled) && !gate_exps_s &&
         (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || (type_op == LLM_FFN_SITU && gate_up_exps)) &&
@@ -2366,7 +2370,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // copy is the first point that joins the CPU result.
     if (moe_cold && llama_expert_tier::cold_first_enabled()) {
         cold = llama_expert_tier::end_moe_cold(ctx0, gw, uw, down_exps, x_in, selected_experts,
-                cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale);
+                cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
         if (cold) {
             if (page_prefetch) {
                 ggml_build_forward_expand(gf, page_prefetch);
@@ -2549,7 +2553,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (moe_cold) {
         if (!cold) {
             cold = llama_expert_tier::end_moe_cold(ctx0, gw, uw, down_exps, x_in, selected_experts,
-                    cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale);
+                    cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
             if (cold && page_prefetch) {
                 // hot branch, then the read-ahead: the cold op follows directly,
                 // so both CPU ops land in one split

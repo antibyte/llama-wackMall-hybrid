@@ -2477,14 +2477,24 @@ static void ggml_moe_activate_range(
     }
 }
 
-// act: enum ggml_moe_cold_act with DEFAULT resolved; scale (1.0f: none) multiplies gate and up first
+// act: enum ggml_moe_cold_act with DEFAULT resolved; scale (1.0f: none) multiplies gate and up first;
+// limit > 0 (SiLU only): up clamped to [-limit, limit], silu(gate) to at most limit
 static void ggml_moe_activate_range_act(
-        float * gate, float * up, int64_t begin, int64_t end, int act, float beta, float lb, float scale) {
+        float * gate, float * up, int64_t begin, int64_t end, int act, float beta, float lb, float scale, float limit) {
     if (scale != 1.0f) {
         for (int64_t i = begin; i < end; i++) {
             gate[i] *= scale;
             up[i]   *= scale;
         }
+    }
+    if (act == GGML_MOE_COLD_ACT_SILU && limit > 0.0f) {
+        for (int64_t i = begin; i < end; i++) {
+            const float g = gate[i];
+            const float silu_g = fminf(g / (1.0f + expf(-g)), limit);
+            const float u = fminf(fmaxf(up[i], -limit), limit);
+            gate[i] = silu_g * u;
+        }
+        return;
     }
     if (act == GGML_MOE_COLD_ACT_SITU) {
         const float inv_beta = 1.0f/beta;
@@ -2555,10 +2565,12 @@ static void ggml_compute_forward_moe_cold(
         }
     }
 
-    // gate/up share a type; down may use a different quant
+    // gate and up may differ in type (mixed-quant layouts keep some up tensors at Q6_K next to a
+    // Q4_K gate) as long as both dot against the same quantized x; down may use any quant
     const enum ggml_type type_g = w_gate->type;
+    const enum ggml_type type_u = w_up->type;
     const enum ggml_type type_d = w_down->type;
-    GGML_ASSERT(w_up->type == type_g);
+    GGML_ASSERT(type_traits_cpu[type_u].vec_dot_type == type_traits_cpu[type_g].vec_dot_type);
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(x->ne[1] == 1 && x->nb[0] == sizeof(float));
@@ -2572,6 +2584,7 @@ static void ggml_compute_forward_moe_cold(
     GGML_ASSERT(n_as > 0);
 
     ggml_vec_dot_t    const vec_dot_g = type_traits_cpu[type_g].vec_dot;
+    ggml_vec_dot_t    const vec_dot_u = type_traits_cpu[type_u].vec_dot;
     enum ggml_type    const vdt_g     = type_traits_cpu[type_g].vec_dot_type;
     ggml_from_float_t const from_fx   = type_traits_cpu[vdt_g].from_float;
     ggml_vec_dot_t    const vec_dot_d = type_traits_cpu[type_d].vec_dot;
@@ -2621,10 +2634,10 @@ static void ggml_compute_forward_moe_cold(
     const int profile_layer = profile_phases ? dst->op_params[0] : -1;
     const bool multi_row = ggml_cpu_moe_get_multi_row() && ggml_cpu_has_avx2();
     const bool reuse_rows = ggml_cpu_moe_get_reuse_rows() || multi_row;
-    const bool multi_gate_up = multi_row && type_g == GGML_TYPE_Q4_K;
+    const bool multi_gate_up = multi_row && type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K;
     const bool multi_down = multi_row && type_d == GGML_TYPE_Q5_K;
     const bool fused_gate_up = ggml_cpu_moe_get_fused_gate_up() &&
-            type_g == GGML_TYPE_Q4_K && ggml_cpu_has_avx2();
+            type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K && ggml_cpu_has_avx2();
     const bool verify_transient = atomic_load_explicit(&g_moe_transient_gate_up_verify, memory_order_acquire);
 
     // quantize x once, shared by all experts
@@ -2793,7 +2806,7 @@ static void ggml_compute_forward_moe_cold(
                             float ures[4];
                             vec_dot_g(ne_embd, gres, sizeof(float),
                                     wg + i*w_gate->nb[1], 0, xcol, q_embd, run);
-                            vec_dot_g(ne_embd, ures, sizeof(float),
+                            vec_dot_u(ne_embd, ures, sizeof(float),
                                     wu + i*w_up->nb[1], 0, xcol, q_embd, run);
                             for (int r = 0; r < run; ++r) {
                                 gate_out[(col0[cur_a] + c + r)*n_ff + i] = gres[r];
@@ -2807,7 +2820,7 @@ static void ggml_compute_forward_moe_cold(
                                         wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                             } else {
                                 vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                                vec_dot_g(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
+                                vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
                             }
                         }
                         c += run;
@@ -2830,7 +2843,7 @@ static void ggml_compute_forward_moe_cold(
                                     wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                         } else {
                             vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                            vec_dot_g(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
+                            vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
                         }
                     }
                 }
@@ -2906,9 +2919,10 @@ static void ggml_compute_forward_moe_cold(
     if (act == GGML_MOE_COLD_ACT_DEFAULT) {
         act = (w_gate == w_up) ? GGML_MOE_COLD_ACT_GELU : GGML_MOE_COLD_ACT_SILU;
     }
-    float act_beta, act_lb;
-    memcpy(&act_beta, &dst->op_params[2], sizeof(float));
-    memcpy(&act_lb,   &dst->op_params[3], sizeof(float));
+    float act_beta, act_lb, act_limit;
+    memcpy(&act_beta,  &dst->op_params[2], sizeof(float));
+    memcpy(&act_lb,    &dst->op_params[3], sizeof(float));
+    memcpy(&act_limit, &dst->op_params[4], sizeof(float));
     // src[7] is either the i64 gate weight pointers (unused here) or the f32 gate/up scale
     const float * gu_scale = (dst->src[7] && dst->src[7]->type == GGML_TYPE_F32) ? (const float *) dst->src[7]->data : NULL;
 
@@ -2931,7 +2945,7 @@ static void ggml_compute_forward_moe_cold(
             float * go = gate_out + c*n_ff;
             float * uo = up_out + c*n_ff;
             const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
-            ggml_moe_activate_range_act(go, uo, i0, i1, act, act_beta, act_lb, sc);
+            ggml_moe_activate_range_act(go, uo, i0, i1, act, act_beta, act_lb, sc, act_limit);
             from_fa(go + i0, act_q + c*q_ff + ggml_row_size(vdt_d, i0), i1 - i0);
             current = column_end;
         }
@@ -2940,7 +2954,7 @@ static void ggml_compute_forward_moe_cold(
             float * go = gate_out + c*n_ff;
             float * uo = up_out + c*n_ff;
             const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
-            ggml_moe_activate_range_act(go, uo, 0, n_ff, act, act_beta, act_lb, sc);
+            ggml_moe_activate_range_act(go, uo, 0, n_ff, act, act_beta, act_lb, sc, act_limit);
             from_fa(go, act_q + c*q_ff, n_ff);
         }
     }

@@ -2,6 +2,7 @@
 #include "ggml.h"
 #include "quants.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -217,6 +218,96 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
     ggml_free(ctx);
 }
 
+// MOE_COLD against a scalar reference on dequantized weights: gate and up may differ in type
+// (same vec_dot_type), and the SwiGLU limit clamps up to [-limit, limit] and silu(gate) to <= limit.
+static void test_moe_cold_ref(enum ggml_type up_type, float limit, bool optimized) {
+    constexpr int n_embd = 512;
+    constexpr int n_ff = 512;
+    constexpr int n_out = 256;
+    constexpr int n_expert = 4;
+    constexpr int n_ids = 2;
+    constexpr int n_tokens = 3;
+    ggml_init_params params = {8*1024*1024, nullptr, false};
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    auto * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert);
+    auto * up = ggml_new_tensor_3d(ctx, up_type, n_embd, n_ff, n_expert);
+    auto * down = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, n_ff, n_out, n_expert);
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
+    auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_expert);
+    fill_moe_weight(gate, 1);
+    fill_moe_weight(up, 2);
+    fill_moe_weight(down, 3);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int i = 0; i < n_embd; ++i) {
+            ((float *) x->data)[t*n_embd + i] = float((i*13 + t*19) % 127 - 63)*0.01f;
+        }
+        for (int k = 0; k < n_ids; ++k) {
+            ((int32_t *) ids->data)[t*n_ids + k] = (t + k) % n_expert;
+        }
+    }
+    for (int e = 0; e < n_expert; ++e) {
+        ((int32_t *) mask->data)[e] = 1;
+    }
+
+    auto * result = ggml_moe_cold(ctx, gate, up, down, x, ids, mask, nullptr, nullptr, nullptr, nullptr);
+    if (limit > 0.0f) {
+        ggml_moe_cold_set_swiglu_limit(result, limit);
+    }
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, result);
+    ggml_cpu_moe_set_reuse_rows(optimized);
+    ggml_cpu_moe_set_multi_row(optimized);
+    ggml_cpu_moe_set_fused_gate_up(optimized);
+    auto plan = ggml_graph_plan(graph, 4, nullptr);
+    std::vector<uint8_t> work(plan.work_size + 64);
+    plan.work_data = (uint8_t *) ((uintptr_t(work.data()) + 63) & ~uintptr_t(63));
+    GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+
+    auto dequant = [](const ggml_tensor * w, int e, int r, std::vector<float> & row) {
+        row.resize(w->ne[0]);
+        ggml_get_type_traits(w->type)->to_float((const char *) w->data + e*w->nb[2] + r*w->nb[1], row.data(), w->ne[0]);
+    };
+    std::vector<float> row, act(n_ff);
+    double err2 = 0.0, ref2 = 0.0;
+    int clamped = 0;
+    for (int t = 0; t < n_tokens; ++t) {
+        const float * xt = (const float *) x->data + t*n_embd;
+        for (int k = 0; k < n_ids; ++k) {
+            const int e = ((int32_t *) ids->data)[t*n_ids + k];
+            for (int i = 0; i < n_ff; ++i) {
+                double g = 0.0, u = 0.0;
+                dequant(gate, e, i, row);
+                for (int j = 0; j < n_embd; ++j) g += row[j]*xt[j];
+                dequant(up, e, i, row);
+                for (int j = 0; j < n_embd; ++j) u += row[j]*xt[j];
+                double sg = g/(1.0 + std::exp(-g));
+                if (limit > 0.0f) {
+                    clamped += sg > limit || std::fabs(u) > limit;
+                    sg = std::min(sg, (double) limit);
+                    u = std::min(std::max(u, (double) -limit), (double) limit);
+                }
+                act[i] = float(sg*u);
+            }
+            const auto * column = (const float *) ((const char *) result->data + t*result->nb[2] + k*result->nb[1]);
+            for (int o = 0; o < n_out; ++o) {
+                double r = 0.0;
+                dequant(down, e, o, row);
+                for (int i = 0; i < n_ff; ++i) r += row[i]*act[i];
+                err2 += (column[o] - r)*(column[o] - r);
+                ref2 += r*r;
+            }
+        }
+    }
+    const double rel = std::sqrt(err2/std::max(ref2, 1e-30));
+    if (rel > 0.03 || (limit > 0.0f && clamped == 0)) {
+        GGML_ABORT("MOE_COLD reference mismatch: up=%d limit=%g optimized=%d rel=%g clamped=%d", (int) up_type, limit, optimized, rel, clamped);
+    }
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_cpu_init();
     if (ggml_cpu_has_avx2()) {
@@ -237,6 +328,10 @@ int main() {
         }
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q4_K);
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q6_K);
+        test_moe_cold_ref(GGML_TYPE_Q4_K, 0.0f, optimized);
+        test_moe_cold_ref(GGML_TYPE_Q6_K, 0.0f, optimized);
+        test_moe_cold_ref(GGML_TYPE_Q4_K, 0.05f, optimized);
+        test_moe_cold_ref(GGML_TYPE_Q6_K, 0.05f, optimized);
     }
     return 0;
 }
