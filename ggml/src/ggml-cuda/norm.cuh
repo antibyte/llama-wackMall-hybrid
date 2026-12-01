@@ -16,3 +16,6 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// [mul] -> l2_norm -> scale (GGML_CUDA_L2_CLIP_FUSION); mul may be nullptr
+void ggml_cuda_op_l2_norm_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, const ggml_tensor * l2, ggml_tensor * sc);

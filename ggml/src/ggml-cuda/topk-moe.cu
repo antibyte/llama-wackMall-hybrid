@@ -16,6 +16,10 @@ struct topk_moe_config {
     bool use_sqrt_softplus;
     bool with_norm;
     bool delayed_softmax;
+    // norm as sum_rows -> scale_bias(1, eps) -> div (expert_weights_norm_eps, Inkling 2), with the rounding of those
+    // kernels: weight k in lane k summed by the same butterfly as sum_rows, sum + eps, true division
+    bool  norm_eps;
+    float norm_eps_val;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -259,7 +263,14 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
         }
     }
 
-    if (config.with_norm) {
+    if (config.with_norm && config.norm_eps) {
+        // n_expert_used <= WARP_SIZE: lane k holds weight k in output_weights[0]
+        float s = warp_reduce_sum(int(threadIdx.x) < n_expert_used ? output_weights[0] : 0.0f);
+        s = 1.0f * s + config.norm_eps_val;
+        for (int i = 0; i < experts_per_thread; i++) {
+            output_weights[i] = output_weights[i] / s;
+        }
+    } else if (config.with_norm) {
         wt_sum              = warp_reduce_sum(wt_sum);
         wt_sum              = max(wt_sum, clamp_val);
         const float inv_sum = 1.0f / wt_sum;
@@ -386,7 +397,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const bool with_norm = clamp != nullptr;
 
     float clamp_val = -INFINITY;
-    if (clamp) {
+    const bool norm_eps = clamp != nullptr && clamp->op == GGML_OP_SCALE;
+    if (clamp && !norm_eps) {
         clamp_val = ggml_get_op_params_f32(clamp, 0);
     }
 
@@ -395,6 +407,11 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
+    config.norm_eps          = norm_eps;
+    config.norm_eps_val      = norm_eps ? ggml_get_op_params_f32(clamp, 1) : 0.0f;
+    if (norm_eps) {
+        GGML_ASSERT(n_expert_used <= WARP_SIZE && !args.delayed_softmax);
+    }
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

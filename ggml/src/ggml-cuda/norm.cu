@@ -331,6 +331,74 @@ static __global__ void l2_norm_f32(
     }
 }
 
+// [mul(x, w)] -> l2_norm -> scale in one kernel (Inkling clip(): q, k and the relative logits).
+// The same expressions as the three kernels: x*w rounded, the l2_norm reduction, then s*(n*xi) + b.
+template <int block_size, bool has_mul>
+static __global__ void l2_norm_clip_f32(
+        const float * x, const float * w, const int w_ne0, const int w_ne1, const int w_ne2, const int64_t w_s1,
+        const int64_t w_s2, float * dst, const int ncols, const int64_t stride_row, const int64_t stride_channel,
+        const int64_t stride_sample, const float eps, const float s, const float b) {
+    const int nrows     = gridDim.x;
+    const int nchannels = gridDim.y;
+
+    const int row       = blockIdx.x;
+    const int channel   = blockIdx.y;
+    const int sample    = blockIdx.z;
+    const int tid       = threadIdx.x;
+
+    x   += sample*stride_sample + channel*stride_channel + row*stride_row;
+    dst += ((sample*nchannels + channel)*nrows + row)*ncols;
+    if constexpr (has_mul) {
+        w += (row % w_ne1)*w_s1 + (channel % w_ne2)*w_s2;
+    }
+
+    float tmp = 0.0f;
+
+    ggml_cuda_pdl_sync();
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = has_mul ? x[col] * w[col % w_ne0] : x[col];
+        tmp += xi * xi;
+    }
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    ggml_cuda_pdl_lc();
+
+    const float scale = rsqrtf(fmaxf(tmp, eps * eps));
+
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = has_mul ? x[col] * w[col % w_ne0] : x[col];
+        const float yi = scale * xi;
+        dst[col] = s * yi + b;
+    }
+}
+
+void ggml_cuda_op_l2_norm_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, const ggml_tensor * l2, ggml_tensor * sc) {
+    const ggml_tensor * src = mul ? mul->src[0] : l2->src[0];
+    const ggml_tensor * w   = mul ? mul->src[1] : nullptr;
+
+    float eps, s, b;
+    memcpy(&eps, l2->op_params, sizeof(float));
+    memcpy(&s, (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&b, (const float *) sc->op_params + 1, sizeof(float));
+
+    const int64_t ncols = l2->ne[0];
+    const dim3 blocks_num(l2->ne[1], l2->ne[2], l2->ne[3]);
+    const dim3 block_dims(WARP_SIZE, 1, 1);
+    const int64_t s01 = src->nb[1] / sizeof(float);
+    const int64_t s02 = src->nb[2] / sizeof(float);
+    const int64_t s03 = src->nb[3] / sizeof(float);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{blocks_num, block_dims, 0, ctx.stream()};
+    if (w) {
+        ggml_cuda_kernel_launch(l2_norm_clip_f32<WARP_SIZE, true>, launch_params, (const float *) src->data, (const float *) w->data,
+            (int) w->ne[0], (int) w->ne[1], (int) w->ne[2], (int64_t) (w->nb[1] / sizeof(float)), (int64_t) (w->nb[2] / sizeof(float)),
+            (float *) sc->data, (int) ncols, s01, s02, s03, eps, s, b);
+    } else {
+        ggml_cuda_kernel_launch(l2_norm_clip_f32<WARP_SIZE, false>, launch_params, (const float *) src->data, (const float *) nullptr,
+            1, 1, 1, (int64_t) 0, (int64_t) 0, (float *) sc->data, (int) ncols, s01, s02, s03, eps, s, b);
+    }
+}
+
 static void norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {

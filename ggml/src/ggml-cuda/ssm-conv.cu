@@ -217,7 +217,7 @@ static void ssm_conv_tree_f32_cuda(const float * src0, const float * src1, const
 // ssm_conv_f32 reading its window straight from the concat sources (conv state, new tokens)
 // instead of the concat result; also writes the copied conv-state windows into the cache.
 // A row reads all of its inputs before writing, so dst may alias the new tokens with the same layout.
-template <bool apply_silu, size_t split_d_inner, size_t d_conv, int max_n_t>
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, int max_n_t, bool residual = false>
 static __global__ void ssm_conv_concat_f32(const ggml_cuda_ssm_conv_concat cc, const float * src1_ptr,
                                            const float * bias_ptr, const int src1_nb1,
                                            float * dst_ptr, const int dst_nb0, const int dst_nb1, const int dst_nb2,
@@ -277,7 +277,17 @@ static __global__ void ssm_conv_concat_f32(const ggml_cuda_ssm_conv_concat cc, c
             sumf += x[(i + j) % d_conv] * w[j];
         }
         sumf += bv;
-        y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        if constexpr (residual) {
+            // add(x, conv) then scale, as two kernels would round it
+            const float r = xs[ne0_a + i] + sumf;
+            float       o = cc.res_scale * r + cc.res_bias;
+            if (cc.res_y != nullptr) {
+                o = *(const float *) (cc.res_y + i * cc.res_y_nb1 + row * sizeof(float)) + o;
+            }
+            y_block[i * stride_y + tid] = o;
+        } else {
+            y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        }
     }
 
     for (int k = 0; k < cc.n_cpy; k++) {
@@ -300,7 +310,10 @@ static void ssm_conv_concat_f32_cuda(const ggml_cuda_ssm_conv_concat & cc, const
     const dim3 blocks(n_s, nr / threads, 1);
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        if (n_t <= 8) {
+        if (!apply_silu && cc.res_out != nullptr && n_t <= 8) {
+            ssm_conv_concat_f32<false, threads, kNC, 8, true><<<blocks, threads, 0, stream>>>(
+                cc, src1, bias, src1_nb1, (float *) cc.res_out, sizeof(float), cc.res_out_nb1, cc.res_out_nb2, n_t);
+        } else if (n_t <= 8) {
             ssm_conv_concat_f32<apply_silu, threads, kNC, 8><<<blocks, threads, 0, stream>>>(
                 cc, src1, bias, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {

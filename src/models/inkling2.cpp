@@ -320,7 +320,19 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    ggml_tensor * res = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+
+    // LLAMA_INKLING2_CONV_EXPAND=1 (default 0): in one-token graphs the conv chain follows its concat directly. Otherwise
+    // the next layer's state gather can land between them and reuse the conv state's memory, which keeps the CUDA
+    // conv fusion (GGML_CUDA_CONV_CONCAT_FUSION with GGML_CUDA_CONV_CONCAT_REORDER=0) off for the post-MoE conv.
+    static const bool expand = [] {
+        const char * e = getenv("LLAMA_INKLING2_CONV_EXPAND");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (expand && n_tokens == 1) {
+        ggml_build_forward_expand(gf, res);
+    }
+    return res;
 }
 
 llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {

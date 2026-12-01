@@ -23,6 +23,16 @@ struct ggml_cuda_ssm_conv_concat {
     int          cpy_col[GGML_CUDA_CONV_CONCAT_MAX_CPY];        // first concat column of the copied window
     char *       cpy_dst[GGML_CUDA_CONV_CONCAT_MAX_CPY];        // window rows of one sequence are contiguous
     int64_t      cpy_seq_stride[GGML_CUDA_CONV_CONCAT_MAX_CPY]; // bytes between sequences
+    // GGML_CUDA_CONV_RESIDUAL_FUSION: conv -> add(new tokens, conv) -> scale, written to res_out
+    // (res_scale * (x + conv) + res_bias, the same expressions as the add and scale kernels)
+    char *       res_out     = nullptr;
+    int64_t      res_out_nb1 = 0;
+    int64_t      res_out_nb2 = 0;
+    float        res_scale   = 1.0f;
+    float        res_bias    = 0.0f;
+    // and a following add(y, .) (the layer residual): res_out = y + result
+    const char * res_y       = nullptr;
+    int64_t      res_y_nb1   = 0;
 };
 
 // l2_norm of q/k, the get_rows gather of the recurrent state and the gate activations, done by gated_delta_net
@@ -79,6 +89,7 @@ struct ggml_cuda_graph_fusion {
     std::vector<char>                                                   ran_idx;  // by node index: run as part of an adjacent fusion
     int                                                                 n_skip = 0;
     std::unordered_map<const ggml_tensor *, ggml_cuda_ssm_conv_concat> conv; // keyed by the SSM_CONV node
+    int n_conv_res = 0; // convs that also run their residual add and scale (GGML_CUDA_CONV_RESIDUAL_FUSION)
     std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_prologue>    gdn;  // keyed by the GATED_DELTA_NET node
     std::unordered_map<const ggml_tensor *, ggml_cuda_mm_takeover>     mm;   // keyed by the MUL_MAT / MUL_MAT_ID node
 
