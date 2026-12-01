@@ -910,6 +910,49 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_i
 }
 
 //
+// mtmd_image_preprocessor_inkling2v (ported from upstream llama.cpp)
+//
+
+mtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input) {
+    const int align = hparams.patch_size * hparams.n_merge;
+    auto align_up = [align](int v) { return (v + align - 1) / align * align; };
+    clip_image_size size = input.get_size();
+    clip_image_u8 resized;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(align_up(size.width)) * align_up(size.height) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        size = img_tool::calc_size_preserved_ratio(size, align, hparams.image_min_pixels, hparams.image_max_pixels);
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE, hparams.image_pad_color);
+    }
+    const clip_image_u8 & img = too_large ? resized : input;
+    const int width  = align_up(size.width);
+    const int height = align_up(size.height);
+    clip_image_f32 padded;
+    padded.set_size({width, height}, img.is_placeholder(), false);
+    if (!img.is_placeholder()) {
+        std::vector<float> pixels(size_t(width) * height * 3, -1.0f);
+        const auto & src = img.get_ro_buf();
+        for (int y = 0; y < size.height; ++y) {
+            for (size_t i = 0; i < size_t(size.width) * 3; ++i) {
+                pixels[size_t(y) * width * 3 + i] = src[size_t(y) * size.width * 3 + i];
+            }
+        }
+        padded.cpy_buf(pixels);
+        // the reference's fused rescale and normalization, the -1 padding included
+        float mean[3], std[3];
+        for (int c = 0; c < 3; ++c) {
+            mean[c] = hparams.image_mean[c] * 255.0f;
+            std[c]  = hparams.image_std[c] * 255.0f;
+        }
+        padded.normalize(mean, std);
+    }
+    mtmd_image_preproc_out output;
+    output.append(hparams, padded, false);
+    return output;
+}
+
+//
 // mtmd_image_preprocessor_longest_edge
 //
 

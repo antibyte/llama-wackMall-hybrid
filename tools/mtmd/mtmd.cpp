@@ -531,6 +531,13 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_llava_uhd>(ctx_v);
                     ov_img_first = false;
                 } break;
+            case PROJECTOR_TYPE_INKLING2V:
+                {
+                    // Inkling-2-Mini (ported from upstream llama.cpp): the chat template gives the image
+                    // its own content block, the tower's output follows this token
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(ctx_v);
+                } break;
             case PROJECTOR_TYPE_STEP3VL:
                 {
                     // Step3 format:

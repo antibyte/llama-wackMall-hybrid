@@ -1748,6 +1748,59 @@ static bool is_inkling_template(const std::string & src) {
            src.find("<|content_image|>") != std::string::npos;
 }
 
+// The Inkling template makes one message block per content part, but the server puts a media marker inside
+// the text of a message. Every text block with markers is split so each picture gets its own block
+// (ported from upstream common/parsers/inkling.cpp, on the rendered string):
+//   <hdr><|content_text|>A<__media_x__>B<|end_message|>
+//   -> <hdr><|content_text|>A<|end_message|><hdr><__media_x__><|end_message|><hdr><|content_text|>B<|end_message|>
+// mtmd then writes <|content_image|> and the image embeddings in place of the marker.
+static std::string inkling_split_media(const std::string & prompt) {
+    const std::string TEXT      = "<|content_text|>";
+    const std::string END       = "<|end_message|>";
+    const std::string HDR       = "<|message_";
+    const std::string MEDIA_BEG = "<__media_";
+    const std::string MEDIA_END = "__>";
+
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        const size_t m = prompt.find(MEDIA_BEG, pos);
+        if (m == std::string::npos) {
+            out.append(prompt, pos, std::string::npos);
+            break;
+        }
+        const size_t text = prompt.rfind(TEXT, m);
+        const size_t hdr  = text == std::string::npos || text < pos ? std::string::npos : prompt.rfind(HDR, text);
+        const size_t end  = prompt.find(END, m);
+        const size_t next = prompt.find(HDR, m);
+        if (hdr == std::string::npos || hdr < pos || end == std::string::npos || (next != std::string::npos && next < end)) {
+            // not inside a text block of this template: leave it
+            const size_t me = prompt.find(MEDIA_END, m);
+            const size_t stop = me == std::string::npos ? m + MEDIA_BEG.size() : me + MEDIA_END.size();
+            out.append(prompt, pos, stop - pos);
+            pos = stop;
+            continue;
+        }
+        const std::string header = prompt.substr(hdr, text - hdr);
+        std::string body = prompt.substr(text + TEXT.size(), end - text - TEXT.size());
+        out.append(prompt, pos, hdr - pos);
+        while (!body.empty()) {
+            const size_t b = body.find(MEDIA_BEG);
+            const size_t e = b == std::string::npos ? std::string::npos : body.find(MEDIA_END, b);
+            if (b == 0 && e != std::string::npos) {
+                out += header + body.substr(0, e + MEDIA_END.size()) + END;
+                body.erase(0, e + MEDIA_END.size());
+            } else {
+                const size_t len = (b == std::string::npos || e == std::string::npos) ? body.size() : b;
+                out += header + TEXT + body.substr(0, len) + END;
+                body.erase(0, len);
+            }
+        }
+        pos = end + END.size();
+    }
+    return out;
+}
+
 // Inkling 1 and 2 (ported from the Unsloth llama.cpp b12588-mix) - the assistant turn is a list of blocks, all closed by <|end_message|>:
 //   <|message_model|><|content_thinking|>...<|end_message|>
 //   <|message_model|><|content_text|>...<|end_message|>
@@ -1756,7 +1809,7 @@ static common_chat_params common_chat_params_init_inkling(const common_chat_temp
                                                           const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    data.prompt            = inkling_split_media(common_chat_template_direct_apply_impl(tmpl, inputs));
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
