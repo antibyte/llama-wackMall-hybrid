@@ -3190,6 +3190,25 @@ private:
                n_swa > 0;
     }
 
+    // LLAMA_SERVER_CKPT_WINDOW_POS_MIN=1 (default 0): a context checkpoint of a hybrid model records the oldest
+    // position of its attention window (llama_memory_seq_pos_min_window). seq_pos_min of the hybrid memory is the
+    // recurrent tail, so the restore test (pos_min < pos_next - n_swa) passed only checkpoints at least n_swa
+    // tokens before the common prefix: Inkling/Caveling re-processed 1-2k tokens per tool round and a follow-up
+    // turn often from 0 (no checkpoint far enough back).
+    static bool checkpoint_window_pos_min() {
+        static const bool window = [] {
+            const char * e = getenv("LLAMA_SERVER_CKPT_WINDOW_POS_MIN");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        return window;
+    }
+
+    llama_pos checkpoint_pos_min(const server_slot & slot) const {
+        llama_memory_t mem = llama_get_memory(ctx_tgt);
+        return checkpoint_window_pos_min() && ctx_tgt_is_hybrid ? llama_memory_seq_pos_min_window(mem, slot.id)
+                                                                : llama_memory_seq_pos_min(mem, slot.id);
+    }
+
     void maybe_checkpoint_now(server_slot & slot, const char * reason, int64_t min_gap = 32) {
         if (!slot_needs_partial_checkpoint(slot)) {
             return;
@@ -3201,7 +3220,7 @@ private:
                 slot.prompt.checkpoints.back().n_tokens == slot.prompt.n_tokens()) {
             return;
         }
-        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_min = checkpoint_pos_min(slot);
         const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
         if (pos_min < 0) {
             return;
@@ -4413,6 +4432,8 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
+                                // checkpoints with the attention window's pos_min (LLAMA_SERVER_CKPT_WINDOW_POS_MIN, hybrid)
+                                const bool window_ckpt = ctx_tgt_is_hybrid && checkpoint_window_pos_min();
                                 if (pos_min >= pos_min_thold) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
@@ -4421,6 +4442,11 @@ private:
                                         [&](const auto & cur) {
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
+                                            if (window_ckpt) {
+                                                // the recurrent state holds pos_max: resume at pos_max + 1, with a token left to process
+                                                return cur.pos_max + 1 <= pos_next - (has_new_tokens ? 0 : 1) &&
+                                                       (cur.pos_min < pos_min_thold || cur.pos_min == 0);
+                                            }
                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
                                             if (cur.pos_max > pos_next) {
                                                 return false;
@@ -4438,7 +4464,8 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
-                                        pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+                                        pos_next = window_ckpt ? std::min(pos_next, it->pos_max + 1)
+                                                               : std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
                                     }
@@ -4806,7 +4833,7 @@ private:
                     llama_pos pos_min = -1;
                     llama_pos pos_max = -1;
                     if (do_checkpoint) {
-                        pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                        pos_min = checkpoint_pos_min(slot);
                         pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
                         if (pos_min < 0) {
                             do_checkpoint = false;

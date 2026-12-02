@@ -781,6 +781,13 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Like llama_memory_seq_pos_min, but hybrid memory reports only its attention part: the oldest position
+    // a partial state snapshot (context checkpoint) of the sequence holds. The recurrent part keeps only its
+    // tail, so llama_memory_seq_pos_min of a hybrid memory is always the last position.
+    LLAMA_API llama_pos llama_memory_seq_pos_min_window(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
     // Returns the largest position present in the memory for the specified sequence
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
     // Return -1 if the sequence is empty

@@ -116,6 +116,9 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    // oldest position a partial snapshot holds (llama_memory_seq_pos_min_window); hybrid memory: the attention part
+    virtual llama_pos seq_pos_min_window(llama_seq_id seq_id) const { return seq_pos_min(seq_id); }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //
