@@ -1309,7 +1309,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
 
         if (is_nvidia_turing_plus) {
-            if (ncols_dst == 1 &&
+            // GGML_CUDA_MMVQ_IQ3_SMALL_K=1 (default 0): IQ3_XXS/IQ3_S take the small-K layout too. With K = 2304 a row has
+            // only 9 super-blocks, so 7 of the 16 per-iteration blocks of the 4-warp layout stay idle (Inkling's hot experts).
+            static const bool iq3_small_k = getenv("GGML_CUDA_MMVQ_IQ3_SMALL_K") != nullptr && atoi(getenv("GGML_CUDA_MMVQ_IQ3_SMALL_K")) != 0;
+            if (ncols_dst == 1 && !iq3_small_k &&
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }

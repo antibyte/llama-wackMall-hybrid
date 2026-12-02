@@ -7603,6 +7603,75 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT, one query with an F32 mask per head (Inkling 2 decode: relative bias + window as the mask,
+// sink logits as sinks). CUDA runs it with the vector kernel, with GGML_CUDA_FA_VEC_GQA=1 one block per K/V head.
+struct test_flash_attn_ext_head_mask : public test_case {
+    const int64_t hs;
+    const int64_t nh;  // K/V heads
+    const int64_t gqa;
+    const int64_t kv;
+    const bool sinks;
+
+    std::string vars() override {
+        return VARS_TO_STR5(hs, nh, gqa, kv, sinks);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2*2*hs*kv*nh*gqa;
+    }
+
+    test_flash_attn_ext_head_mask(int64_t hs = 128, int64_t nh = 8, int64_t gqa = 3, int64_t kv = 2048, bool sinks = true)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), sinks(sinks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, 1, nh*gqa, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kv, 1, nh*gqa, 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_add_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x1B1B);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                // the same window for every head (whole hidden tiles at the start, holes), a different bias per head
+                std::vector<float> f(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-4.0f, 4.0f);
+                for (int64_t h = 0; h < nh*gqa; ++h) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        const bool drop = i < kv/3 || i % 13 == 5;
+                        f[h*kv + i] = drop ? -INFINITY : dis(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -10247,6 +10316,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
 
+    // one query with an F32 mask per head (Inkling 2 decode), GQA 2-4 for GGML_CUDA_FA_VEC_GQA
+    for (int64_t gqa : {1, 2, 3, 4}) {
+        for (int64_t kv : {512, 2048, 4864}) {
+            test_cases.emplace_back(new test_flash_attn_ext_head_mask(128, 8, gqa, kv, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_head_mask(128, 8, 3, 1024, false));
+    test_cases.emplace_back(new test_flash_attn_ext_head_mask( 64, 4, 3, 1536, true));
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (int64_t nb : {1, 7, 65}) {
         for (int64_t n_stream : {1, 2}) {
@@ -10459,6 +10536,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int nb : {256, 1024}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1026, true, GGML_TYPE_F16, true));
         }
+    }
+    // Inkling 2 decode attention: the SWA ring (2048 cells, half in the window) and full layers at 4.8k / 13k / 56k
+    for (int64_t kv : {2048, 4864, 13312, 57344}) {
+        test_cases.emplace_back(new test_flash_attn_ext_head_mask(128, 8, 3, kv, true));
     }
 
     // SenseNova-Loop router pair: decode and a prefill ubatch

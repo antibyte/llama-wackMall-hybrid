@@ -4455,6 +4455,331 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+// GGML_CPU_SITU_FUSION=1 (default 0): the SITU expert activation of build_moe_ffn (Inkling 2),
+//   beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb) over the gate and up halves of the merged gate_up output,
+// in one pass instead of cont, cont, four scales, two tanh, sigmoid and two muls: one thread barrier instead of
+// eleven per expert block. The same float operations in the same order, so the result is bit-identical.
+static bool ggml_cpu_situ_fusion_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_SITU_FUSION");
+        enabled = env != NULL && atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
+static bool ggml_cpu_situ_scale_ok(const struct ggml_tensor * t, const struct ggml_tensor * src) {
+    float b;
+    memcpy(&b, (const float *) t->op_params + 1, sizeof(float));
+    return t->op == GGML_OP_SCALE && t->src[0] == src && b == 0.0f;
+}
+
+static bool ggml_cpu_situ_unary_ok(const struct ggml_tensor * t, const struct ggml_tensor * src, enum ggml_unary_op op) {
+    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == op && t->src[0] == src;
+}
+
+// returns the number of graph nodes after node_n that the fused pass covers, 0 if the pattern does not match
+static int ggml_cpu_try_fuse_situ(const struct ggml_cgraph * cgraph, const int node_n, const struct ggml_compute_params * params) {
+    struct ggml_tensor * n[11];
+    int idx[11];
+    int k = 0;
+    for (int i = node_n; i < cgraph->n_nodes && k < 11; i++) {
+        struct ggml_tensor * t = cgraph->nodes[i];
+        if (ggml_op_is_empty(t->op)) {
+            continue; // the row views of gate_up
+        }
+        n[k] = t;
+        idx[k] = i;
+        k++;
+    }
+    if (k < 11) {
+        return 0;
+    }
+    // gate: cont, scale(1/beta), tanh, scale(beta), sigmoid(cont), mul; up: cont, scale(1/lb), tanh, scale(lb); mul
+    if (n[0]->op != GGML_OP_CONT || n[6]->op != GGML_OP_CONT ||
+            !ggml_cpu_situ_scale_ok(n[1], n[0]) || !ggml_cpu_situ_unary_ok(n[2], n[1], GGML_UNARY_OP_TANH) ||
+            !ggml_cpu_situ_scale_ok(n[3], n[2]) || !ggml_cpu_situ_unary_ok(n[4], n[0], GGML_UNARY_OP_SIGMOID) ||
+            n[5]->op != GGML_OP_MUL || n[5]->src[0] != n[3] || n[5]->src[1] != n[4] ||
+            !ggml_cpu_situ_scale_ok(n[7], n[6]) || !ggml_cpu_situ_unary_ok(n[8], n[7], GGML_UNARY_OP_TANH) ||
+            !ggml_cpu_situ_scale_ok(n[9], n[8]) ||
+            n[10]->op != GGML_OP_MUL || n[10]->src[0] != n[5] || n[10]->src[1] != n[9]) {
+        return 0;
+    }
+    for (int j = 0; j < 11; j++) {
+        if (n[j]->type != GGML_TYPE_F32 || !ggml_are_same_shape(n[j], n[0]) || !ggml_is_contiguous(n[j])) {
+            return 0;
+        }
+        // the intermediate results are never written: nothing outside the chain may read them
+        if (j < 10 && ((n[j]->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx[j]) != (j == 0 ? 2 : 1))) {
+            return 0;
+        }
+    }
+    const struct ggml_tensor * g = n[0]->src[0];
+    const struct ggml_tensor * u = n[6]->src[0];
+    if (g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || !ggml_are_same_shape(g, n[0]) || !ggml_are_same_shape(u, n[0]) ||
+            g->nb[0] != sizeof(float) || u->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    float s1, s2, s3, s4;
+    memcpy(&s1, n[1]->op_params, sizeof(float));
+    memcpy(&s2, n[3]->op_params, sizeof(float));
+    memcpy(&s3, n[7]->op_params, sizeof(float));
+    memcpy(&s4, n[9]->op_params, sizeof(float));
+
+    struct ggml_tensor * dst = n[10];
+    const int64_t nc = dst->ne[0];
+    const int64_t ne1 = dst->ne[1], ne2 = dst->ne[2];
+    const int64_t total = ggml_nelements(dst);
+    // contiguous element ranges per thread (8 decode rows would leave half of 16 threads idle)
+    const int64_t per = (total + params->nth - 1) / params->nth;
+    const int64_t e0 = per * params->ith;
+    const int64_t e1 = MIN(e0 + per, total);
+    float * out = (float *) dst->data;
+    for (int64_t e = e0; e < e1; ) {
+        const int64_t r = e / nc, i0 = e % nc;
+        const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1*ne2);
+        const float * gr = (const float *) ((const char *) g->data + i1*g->nb[1] + i2*g->nb[2] + i3*g->nb[3]);
+        const float * ur = (const float *) ((const char *) u->data + i1*u->nb[1] + i2*u->nb[2] + i3*u->nb[3]);
+        const int64_t iend = MIN(nc, i0 + (e1 - e));
+        for (int64_t i = i0; i < iend; i++) {
+            const float x   = gr[i];
+            const float a   = tanhf(x*s1)*s2;
+            const float sg  = 1.f / (1.f + expf(-x));
+            const float act = a*sg;
+            const float b   = tanhf(ur[i]*s3)*s4;
+            out[r*nc + i] = act*b;
+        }
+        e += iend - i0;
+    }
+    return idx[10] - node_n;
+}
+
+// GGML_CPU_MOE_PIPELINE=1 (default 0): one-token MoE with the SITU activation (Inkling 2): gate_up mul_mat_id, the
+// SITU chain and the down mul_mat_id as one pipelined pass. Even threads compute the gate_up rows expert slot by slot;
+// odd threads activate and quantize a finished slot and compute its down rows meanwhile, so the compute-bound IQ
+// gate_up dots and the memory-bound down dots run at the same time (on SMT siblings as the OS places them; pinning
+// thread i to CPU i measured no better). Odd threads help with gate_up rows while no slot is ready for them. Every row
+// uses the same vec_dot and from_float calls as mul_mat_id and the SITU float operations of ggml_cpu_try_fuse_situ:
+// the output is bit-identical. Inkling decode at 4.8k context: CPU experts 33.1 -> 30.7 ms per token.
+// GGML_CPU_MOE_PIPELINE_ROWS: rows per work item (default 32).
+static bool ggml_cpu_moe_pipeline_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_MOE_PIPELINE");
+        enabled = env != NULL && atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
+static int ggml_cpu_moe_pipeline_rows(void) {
+    static int rows = -1;
+    if (rows < 0) {
+        const char * env = getenv("GGML_CPU_MOE_PIPELINE_ROWS");
+        rows = env != NULL ? MAX(1, atoi(env)) : 32;
+    }
+    return rows;
+}
+
+#define GGML_MOE_PIPE_MAX_SLOTS 16
+#define GGML_MOE_PIPE_ACT_CHUNK 128
+
+struct ggml_moe_pipe_ctr {
+    atomic_int v;
+    char pad[CACHE_LINE_SIZE - sizeof(atomic_int)];
+};
+
+static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, const int node_n, const struct ggml_compute_params * params) {
+    struct ggml_tensor * mm_gu = cgraph->nodes[node_n];
+    // the compute nodes behind it: the 11 SITU nodes, then the down mul_mat_id
+    struct ggml_tensor * n[12];
+    int idx[12];
+    int k = 0;
+    for (int i = node_n + 1; i < cgraph->n_nodes && k < 12; i++) {
+        struct ggml_tensor * t = cgraph->nodes[i];
+        if (ggml_op_is_empty(t->op)) {
+            continue;
+        }
+        n[k] = t;
+        idx[k] = i;
+        k++;
+    }
+    if (k < 12) {
+        return 0;
+    }
+    struct ggml_tensor * mm_dn = n[11];
+    const struct ggml_tensor * w_gu = mm_gu->src[0];
+    const struct ggml_tensor * x    = mm_gu->src[1];
+    const struct ggml_tensor * ids  = mm_gu->src[2];
+    const struct ggml_tensor * w_dn = mm_dn->op == GGML_OP_MUL_MAT_ID ? mm_dn->src[0] : NULL;
+    if (w_dn == NULL || mm_dn->src[1] != n[10] || mm_dn->src[2] != ids || ids->ne[1] != 1 || ids->type != GGML_TYPE_I32 ||
+            x->type != GGML_TYPE_F32 || ggml_nrows(x) != 1 || !ggml_is_contiguous(x) ||
+            mm_gu->type != GGML_TYPE_F32 || mm_dn->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm_gu) || !ggml_is_contiguous(mm_dn) ||
+            ids->ne[0] > GGML_MOE_PIPE_MAX_SLOTS || params->nth < 2) {
+        return 0;
+    }
+    // the SITU chain on the two row views of the gate_up output
+    const int n_ff = (int) n[0]->ne[0];
+    const int n_slots = (int) ids->ne[0];
+    if (n[0]->op != GGML_OP_CONT || n[6]->op != GGML_OP_CONT ||
+            !ggml_cpu_situ_scale_ok(n[1], n[0]) || !ggml_cpu_situ_unary_ok(n[2], n[1], GGML_UNARY_OP_TANH) ||
+            !ggml_cpu_situ_scale_ok(n[3], n[2]) || !ggml_cpu_situ_unary_ok(n[4], n[0], GGML_UNARY_OP_SIGMOID) ||
+            n[5]->op != GGML_OP_MUL || n[5]->src[0] != n[3] || n[5]->src[1] != n[4] ||
+            !ggml_cpu_situ_scale_ok(n[7], n[6]) || !ggml_cpu_situ_unary_ok(n[8], n[7], GGML_UNARY_OP_TANH) ||
+            !ggml_cpu_situ_scale_ok(n[9], n[8]) ||
+            n[10]->op != GGML_OP_MUL || n[10]->src[0] != n[5] || n[10]->src[1] != n[9]) {
+        return 0;
+    }
+    const struct ggml_tensor * gv = n[0]->src[0];
+    const struct ggml_tensor * uv = n[6]->src[0];
+    if (gv->view_src != mm_gu || uv->view_src != mm_gu || gv->nb[0] != sizeof(float) || uv->nb[0] != sizeof(float) ||
+            gv->ne[1] != n_slots || uv->ne[1] != n_slots || uv->ne[0] != n_ff || n[10]->ne[1] != n_slots ||
+            ggml_nelements(n[10]) != (int64_t) n_ff*n_slots || w_dn->ne[0] != n_ff || n_ff % GGML_MOE_PIPE_ACT_CHUNK != 0) {
+        return 0;
+    }
+    for (int j = 0; j < 11; j++) {
+        if (n[j]->type != GGML_TYPE_F32 || (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_node_get_use_count(cgraph, idx[j]) != (j == 0 ? 2 : 1)) {
+            return 0;
+        }
+    }
+    if ((mm_gu->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_n) != 2) {
+        return 0;
+    }
+    const enum ggml_type t_gu = w_gu->type, t_dn = w_dn->type;
+    const enum ggml_type vt_gu = type_traits_cpu[t_gu].vec_dot_type, vt_dn = type_traits_cpu[t_dn].vec_dot_type;
+    ggml_vec_dot_t const dot_gu = type_traits_cpu[t_gu].vec_dot, dot_dn = type_traits_cpu[t_dn].vec_dot;
+    if (dot_gu == NULL || dot_dn == NULL || type_traits_cpu[vt_gu].from_float == NULL || type_traits_cpu[vt_dn].from_float == NULL ||
+            w_gu->nb[0] != ggml_type_size(t_gu) || w_dn->nb[0] != ggml_type_size(t_dn) ||
+            GGML_MOE_PIPE_ACT_CHUNK % ggml_blck_size(vt_dn) != 0 || x->ne[0] % ggml_blck_size(vt_gu) != 0 ||
+            type_traits_cpu[t_gu].nrows != 1 || type_traits_cpu[t_dn].nrows != 1) {
+        return 0;
+    }
+    // work memory: the quantized input, the quantized activations, the counters
+    const size_t xq_size = ggml_row_size(vt_gu, x->ne[0]);
+    const size_t hq_row  = ggml_row_size(vt_dn, n_ff);
+    void * wcur = params->wdata;
+    char * xq = incr_ptr_aligned(&wcur, xq_size, CACHE_LINE_SIZE);
+    char * hq = incr_ptr_aligned(&wcur, hq_row*n_slots, CACHE_LINE_SIZE);
+    struct ggml_moe_pipe_ctr * ctr = incr_ptr_aligned(&wcur, sizeof(struct ggml_moe_pipe_ctr)*5*GGML_MOE_PIPE_MAX_SLOTS, CACHE_LINE_SIZE);
+    if (params->wsize < (size_t) ((char *) wcur - (char *) params->wdata)) {
+        return 0;
+    }
+    struct ggml_moe_pipe_ctr * gu_next  = ctr;
+    struct ggml_moe_pipe_ctr * gu_done  = ctr + 1*GGML_MOE_PIPE_MAX_SLOTS;
+    struct ggml_moe_pipe_ctr * act_next = ctr + 2*GGML_MOE_PIPE_MAX_SLOTS;
+    struct ggml_moe_pipe_ctr * act_done = ctr + 3*GGML_MOE_PIPE_MAX_SLOTS;
+    struct ggml_moe_pipe_ctr * dn_next  = ctr + 4*GGML_MOE_PIPE_MAX_SLOTS;
+
+    const int ith = params->ith, nth = params->nth;
+    const int rows = ggml_cpu_moe_pipeline_rows();
+    const int64_t nr_gu = w_gu->ne[1], nr_dn = w_dn->ne[1];
+    const int nch_gu  = (int) ((nr_gu + rows - 1)/rows);
+    const int nch_dn  = (int) ((nr_dn + rows - 1)/rows);
+    const int nch_act = n_ff / GGML_MOE_PIPE_ACT_CHUNK;
+
+    if (ith == 0) {
+        type_traits_cpu[vt_gu].from_float((const float *) x->data, xq, x->ne[0]);
+        for (int s = 0; s < 5*GGML_MOE_PIPE_MAX_SLOTS; s++) {
+            atomic_store_explicit(&ctr[s].v, 0, memory_order_relaxed);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    float s1, s2, s3, s4;
+    memcpy(&s1, n[1]->op_params, sizeof(float));
+    memcpy(&s2, n[3]->op_params, sizeof(float));
+    memcpy(&s3, n[7]->op_params, sizeof(float));
+    memcpy(&s4, n[9]->op_params, sizeof(float));
+
+    int32_t eid[GGML_MOE_PIPE_MAX_SLOTS];
+    for (int s = 0; s < n_slots; s++) {
+        eid[s] = *(const int32_t *) ((const char *) ids->data + s*ids->nb[0]);
+    }
+
+    // even threads: gate_up rows, slot by slot
+    if (ith % 2 == 0) {
+        for (int s = 0; s < n_slots; s++) {
+            if (eid[s] < 0) {
+                continue;
+            }
+            const char * w = (const char *) w_gu->data + eid[s]*w_gu->nb[2];
+            float * out = (float *) ((char *) mm_gu->data + s*mm_gu->nb[1]);
+            int c;
+            while ((c = atomic_fetch_add_explicit(&gu_next[s].v, 1, memory_order_relaxed)) < nch_gu) {
+                const int64_t r0 = (int64_t) c*rows, r1 = MIN(r0 + rows, nr_gu);
+                for (int64_t r = r0; r < r1; r++) {
+                    dot_gu((int) x->ne[0], &out[r], 0, w + r*w_gu->nb[1], 0, xq, 0, 1);
+                }
+                atomic_fetch_add_explicit(&gu_done[s].v, (int) (r1 - r0), memory_order_release);
+            }
+        }
+    }
+    // every thread (odd ones at once, even ones when their gate_up work is done): activate and quantize a finished
+    // slot, then its down rows
+    for (int s = 0; s < n_slots; s++) {
+        float * dst_s = (float *) ((char *) mm_dn->data + s*mm_dn->nb[1]);
+        if (eid[s] < 0) {
+            if (ith == 0) {
+                memset(dst_s, 0, nr_dn*sizeof(float));
+            }
+            continue;
+        }
+        // until slot s is done, help with the gate_up rows of slot s or a later one
+        while (atomic_load_explicit(&gu_done[s].v, memory_order_acquire) < nr_gu) {
+            bool helped = false;
+            for (int t = s; t < n_slots && !helped; t++) {
+                if (eid[t] < 0 || atomic_load_explicit(&gu_next[t].v, memory_order_relaxed) >= nch_gu) {
+                    continue;
+                }
+                const int cg = atomic_fetch_add_explicit(&gu_next[t].v, 1, memory_order_relaxed);
+                if (cg >= nch_gu) {
+                    continue;
+                }
+                const char * wg = (const char *) w_gu->data + eid[t]*w_gu->nb[2];
+                float * og = (float *) ((char *) mm_gu->data + t*mm_gu->nb[1]);
+                const int64_t r0 = (int64_t) cg*rows, r1 = MIN(r0 + rows, nr_gu);
+                for (int64_t r = r0; r < r1; r++) {
+                    dot_gu((int) x->ne[0], &og[r], 0, wg + r*w_gu->nb[1], 0, xq, 0, 1);
+                }
+                atomic_fetch_add_explicit(&gu_done[t].v, (int) (r1 - r0), memory_order_release);
+                helped = true;
+            }
+            if (!helped) {
+                ggml_thread_cpu_relax();
+            }
+        }
+        const float * gr = (const float *) ((const char *) gv->data + s*gv->nb[1]);
+        const float * ur = (const float *) ((const char *) uv->data + s*uv->nb[1]);
+        int c;
+        while ((c = atomic_fetch_add_explicit(&act_next[s].v, 1, memory_order_relaxed)) < nch_act) {
+            float tmp[GGML_MOE_PIPE_ACT_CHUNK];
+            const int i0 = c*GGML_MOE_PIPE_ACT_CHUNK;
+            for (int i = 0; i < GGML_MOE_PIPE_ACT_CHUNK; i++) {
+                const float g   = gr[i0 + i];
+                const float a   = tanhf(g*s1)*s2;
+                const float sg  = 1.f / (1.f + expf(-g));
+                const float act = a*sg;
+                const float b   = tanhf(ur[i0 + i]*s3)*s4;
+                tmp[i] = act*b;
+            }
+            type_traits_cpu[vt_dn].from_float(tmp, hq + s*hq_row + (i0/ggml_blck_size(vt_dn))*ggml_type_size(vt_dn), GGML_MOE_PIPE_ACT_CHUNK);
+            atomic_fetch_add_explicit(&act_done[s].v, 1, memory_order_release);
+        }
+        while (atomic_load_explicit(&act_done[s].v, memory_order_acquire) < nch_act) {
+            ggml_thread_cpu_relax();
+        }
+        const char * w = (const char *) w_dn->data + eid[s]*w_dn->nb[2];
+        while ((c = atomic_fetch_add_explicit(&dn_next[s].v, 1, memory_order_relaxed)) < nch_dn) {
+            const int64_t r0 = (int64_t) c*rows, r1 = MIN(r0 + rows, nr_dn);
+            for (int64_t r = r0; r < r1; r++) {
+                dot_dn(n_ff, &dst_s[r], 0, w + r*w_dn->nb[1], 0, hq + s*hq_row, 0, 1);
+            }
+        }
+    }
+    GGML_UNUSED(nth);
+    return idx[11] - node_n;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -4466,6 +4791,20 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_moe_pipeline_enabled()) {
+        const int n_fused = ggml_cpu_try_fuse_moe_pipeline(cgraph, node_n, params);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+
+    if (node->op == GGML_OP_CONT && ggml_cpu_situ_fusion_enabled()) {
+        const int n_fused = ggml_cpu_try_fuse_situ(cgraph, node_n, params);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
