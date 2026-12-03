@@ -2565,12 +2565,12 @@ static void ggml_compute_forward_moe_cold(
         }
     }
 
-    // gate and up may differ in type (mixed-quant layouts keep some up tensors at Q6_K next to a
-    // Q4_K gate) as long as both dot against the same quantized x; down may use any quant
+    // gate and up may differ in type (mixed-quant layouts keep some up tensors at Q6_K or Q8_0 next to a
+    // Q4_K gate); when they dot against different quantizations of x, x is quantized once for each.
+    // down may use any quant
     const enum ggml_type type_g = w_gate->type;
     const enum ggml_type type_u = w_up->type;
     const enum ggml_type type_d = w_down->type;
-    GGML_ASSERT(type_traits_cpu[type_u].vec_dot_type == type_traits_cpu[type_g].vec_dot_type);
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(x->ne[1] == 1 && x->nb[0] == sizeof(float));
@@ -2587,16 +2587,21 @@ static void ggml_compute_forward_moe_cold(
     ggml_vec_dot_t    const vec_dot_u = type_traits_cpu[type_u].vec_dot;
     enum ggml_type    const vdt_g     = type_traits_cpu[type_g].vec_dot_type;
     ggml_from_float_t const from_fx   = type_traits_cpu[vdt_g].from_float;
+    enum ggml_type    const vdt_u     = type_traits_cpu[type_u].vec_dot_type;
+    ggml_from_float_t const from_fu   = type_traits_cpu[vdt_u].from_float;
+    const bool              split_xq  = vdt_u != vdt_g;
     ggml_vec_dot_t    const vec_dot_d = type_traits_cpu[type_d].vec_dot;
     enum ggml_type    const vdt_d     = type_traits_cpu[type_d].vec_dot_type;
     ggml_from_float_t const from_fa   = type_traits_cpu[vdt_d].from_float;
 
-    const size_t q_embd = ggml_row_size(vdt_g, ne_embd);
+    const size_t q_embd   = ggml_row_size(vdt_g, ne_embd);
+    const size_t q_embd_u = ggml_row_size(vdt_u, ne_embd);
     const size_t q_ff   = ggml_row_size(vdt_d, n_ff);
 
     void * wdata_cur = params->wdata;
 
     char * xq = (char *) incr_ptr_aligned(&wdata_cur, n_tokens*q_embd, sizeof(int64_t));
+    char * xq_u = split_xq ? (char *) incr_ptr_aligned(&wdata_cur, n_tokens*q_embd_u, sizeof(int64_t)) : xq;
 
     int64_t * matrix_row_counts =
         (int64_t *) incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
@@ -2640,9 +2645,12 @@ static void ggml_compute_forward_moe_cold(
             type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K && ggml_cpu_has_avx2();
     const bool verify_transient = atomic_load_explicit(&g_moe_transient_gate_up_verify, memory_order_acquire);
 
-    // quantize x once, shared by all experts
+    // quantize x once (twice for mixed gate/up dot types), shared by all experts
     for (int64_t t = ith; t < n_tokens; t += nth) {
         from_fx((const float *) ((const char *) x->data + t*x->nb[2]), xq + t*q_embd, ne_embd);
+        if (split_xq) {
+            from_fu((const float *) ((const char *) x->data + t*x->nb[2]), xq_u + t*q_embd_u, ne_embd);
+        }
     }
 
     if (ith == 0) {
@@ -2787,6 +2795,7 @@ static void ggml_compute_forward_moe_cold(
                         }
                         const struct mmid_row_mapping rm = matrix_rows[cur_a*(int64_t)n_ids*n_tokens + c];
                         const char * xcol = xq + (int64_t) rm.i2*q_embd;
+                        const char * xcol_u = xq_u + (int64_t) rm.i2*q_embd_u;
                         int run = 1;
                         if (multi_gate_up) {
                             while (run < 4 && c + run < ir1_end) {
@@ -2807,7 +2816,7 @@ static void ggml_compute_forward_moe_cold(
                             vec_dot_g(ne_embd, gres, sizeof(float),
                                     wg + i*w_gate->nb[1], 0, xcol, q_embd, run);
                             vec_dot_u(ne_embd, ures, sizeof(float),
-                                    wu + i*w_up->nb[1], 0, xcol, q_embd, run);
+                                    wu + i*w_up->nb[1], 0, xcol_u, q_embd_u, run);
                             for (int r = 0; r < run; ++r) {
                                 gate_out[(col0[cur_a] + c + r)*n_ff + i] = gres[r];
                                 up_out[(col0[cur_a] + c + r)*n_ff + i] = ures[r];
@@ -2820,7 +2829,7 @@ static void ggml_compute_forward_moe_cold(
                                         wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                             } else {
                                 vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                                vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
+                                vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
                             }
                         }
                         c += run;
@@ -2833,6 +2842,7 @@ static void ggml_compute_forward_moe_cold(
                     }
                     const struct mmid_row_mapping rm = matrix_rows[cur_a*(int64_t)n_ids*n_tokens + c];
                     const char * xcol = xq + (int64_t) rm.i2*q_embd;
+                    const char * xcol_u = xq_u + (int64_t) rm.i2*q_embd_u;
                     float * gout = gate_out + (col0[cur_a] + c)*n_ff;
                     float * uout = up_out   + (col0[cur_a] + c)*n_ff;
                     for (int64_t i = ir0_start; i < ir0_end; i++) {
@@ -2843,7 +2853,7 @@ static void ggml_compute_forward_moe_cold(
                                     wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                         } else {
                             vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                            vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol, 0, 1);
+                            vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
                         }
                     }
                 }
@@ -4278,15 +4288,20 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         cur = 0;
                         const struct ggml_tensor * w_gate = node->src[0];
+                        const struct ggml_tensor * w_up   = node->src[1];
                         const struct ggml_tensor * w_down = node->src[2];
                         const struct ggml_tensor * x      = node->src[3];
                         const struct ggml_tensor * ids    = node->src[4];
                         const enum ggml_type vdt_g = type_traits_cpu[w_gate->type].vec_dot_type;
+                        const enum ggml_type vdt_u = type_traits_cpu[w_up->type].vec_dot_type;
                         const enum ggml_type vdt_d = type_traits_cpu[w_down->type].vec_dot_type;
                         const int n_as = w_gate->ne[2];
                         const int64_t maxc = ids->ne[0]*ids->ne[1];
-                        // quantized x
+                        // quantized x (a second copy when gate and up dot against different types)
                         cur += ggml_row_size(vdt_g, ggml_nelements(x)) + sizeof(int64_t);
+                        if (vdt_u != vdt_g) {
+                            cur += ggml_row_size(vdt_u, ggml_nelements(x)) + sizeof(int64_t);
+                        }
                         // matrix_row_counts + col0
                         cur += 2*n_as*sizeof(int64_t) + 2*sizeof(int64_t);
                         // matrix_rows
