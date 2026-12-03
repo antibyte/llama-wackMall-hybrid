@@ -1167,6 +1167,11 @@ struct clip_model_loader {
                 }
             }
 
+            if (proj_type == "unlimitedsvg") {
+                // unlimited-svg (baidu/Unlimited-SVG): the deepseek-ocr graph with its position tables
+                // stored for one 2048 px view; the file names its own type so builds without that view refuse it
+                proj_type = "deepseekocr";
+            }
             model.proj_type = clip_projector_type_from_string(proj_type);
 
             if (model.proj_type == PROJECTOR_TYPE_UNKNOWN) {
@@ -1654,6 +1659,14 @@ struct clip_model_loader {
                             hparams.preproc_tile_size = 640;
                             // the CLIP/ViT body runs its layernorms at 1e-5 (the SAM stage uses 1e-6)
                             hparams.eps = 1e-5f;
+                            // unlimited-svg: one global view of preproc_image_size; max_tiles 0 turns tiling off
+                            get_u32(KEY_PREPROC_MIN_TILES, hparams.preproc_min_tiles, false);
+                            get_u32(KEY_PREPROC_MAX_TILES, hparams.preproc_max_tiles, false);
+                            get_u32(KEY_PREPROC_IMAGE_SIZE, hparams.image_size, false);
+                            hparams.warmup_image_size = hparams.image_size;
+                            GGML_ASSERT(hparams.preproc_min_tiles >= 0
+                                        && hparams.preproc_min_tiles <= hparams.preproc_max_tiles
+                                        && hparams.preproc_max_tiles <= 256);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR2) {
                             hparams.preproc_max_tiles = 6;

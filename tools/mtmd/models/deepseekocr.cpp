@@ -188,20 +188,45 @@ ggml_tensor * clip_graph_deepseekocr::build_sam(ggml_tensor * inp_raw) {
                               ggml_cont(ctx0, ggml_permute(ctx0, qr, 0, 2, 1, 3))); // [B*n_heads, W, H, W]
             rw   = ggml_cont(ctx0, ggml_permute(ctx0, rw, 0, 2, 1, 3)); // [B*n_heads, H, W, W]
             rw   = ggml_reshape_4d(ctx0, rw, W, 1, W * H, n_heads * B);
-            rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
             rh   = ggml_mul_mat(ctx0, rh, qr); // [B*n_heads, H, W, H]
             rh   = ggml_reshape_4d(ctx0, rh, 1, H, W * H, n_heads * B);
-            mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
-            mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
-            // casting mask to F16 only required when flash-attn is enabled
-            if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
-                mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
-            }
 
             const float scale = 1.0f / sqrtf(static_cast<float>(d_heads));
 
-            cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
-                             il); // [B, H*W, n_embd]
+            if (B == 1 && W * H > 64 * 64) {
+                // a global view above 1024 px (unlimited-svg: 2048 px, 16384 positions): attend one head at a
+                // time, so the [W*H, W*H] bias and attention matrices are held for one head instead of all n_heads
+                // (ported from Xylolabs/Unlimited-SVG-GGUF llama.cpp-unlimited-svg.patch)
+                ggml_tensor * heads = nullptr;
+                for (int ih = 0; ih < n_heads; ih++) {
+                    // [d_heads, n_heads, W*H, 1] -> [d_heads, 1, W*H, 1]
+                    auto head = [&](ggml_tensor * x) {
+                        x = ggml_view_2d(ctx0, x, d_heads, W * H, x->nb[2], ih * x->nb[1]);
+                        return ggml_reshape_4d(ctx0, ggml_cont(ctx0, x), d_heads, 1, W * H, 1);
+                    };
+                    ggml_tensor * rw_h = ggml_view_3d(ctx0, rw, W, 1, W * H, rw->nb[1], rw->nb[2], ih * rw->nb[3]);
+                    ggml_tensor * rh_h = ggml_view_3d(ctx0, rh, 1, H, W * H, rh->nb[1], rh->nb[2], ih * rh->nb[3]);
+                    mask = ggml_add(ctx0, ggml_repeat_4d(ctx0, rw_h, W, H, W * H, 1), rh_h);
+                    mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, 1, 1);
+                    if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+                        mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                    }
+                    ggml_tensor * out = build_attn(nullptr, nullptr, head(Q), head(K), head(V), mask, scale, il); // [d_heads, W*H]
+                    heads = heads ? ggml_concat(ctx0, heads, out, 0) : out;
+                }
+                cur = ggml_add(ctx0, build_mm(layer.o_w, heads), layer.o_b);
+            } else {
+                rw   = ggml_repeat_4d(ctx0, rw, W, H, W * H, n_heads * B);
+                mask = ggml_add(ctx0, rw, rh); // [B*n_heads, H*W, H, W]
+                mask = ggml_reshape_4d(ctx0, mask, W * H, W * H, n_heads, B);
+                // casting mask to F16 only required when flash-attn is enabled
+                if (flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
+                    mask = ggml_cast(ctx0, mask, GGML_TYPE_F16);
+                }
+
+                cur = build_attn(layer.o_w, layer.o_b, Q, K, V, mask, scale,
+                                 il); // [B, H*W, n_embd]
+            }
             cur = ggml_reshape_4d(ctx0, ggml_cont(ctx0, cur), n_embd, W, H, B);
         }
 
