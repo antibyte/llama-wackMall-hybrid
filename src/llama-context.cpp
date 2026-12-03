@@ -3673,6 +3673,8 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_DEEPSEEK4) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
+        // a looped core (bailingmoe3 LingLoop) runs its layers once per pass on the same tensors
+        res *= std::max<uint32_t>(1u, model.hparams.loop_n_pass);
     } else {
         res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
         for (const auto & lora : model.loras) {

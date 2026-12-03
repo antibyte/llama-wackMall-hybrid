@@ -35,11 +35,19 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.kda_safe_gate);
     GGML_ASSERT(hparams.kda_gate_lower_bound < 0.0f);
 
+    // looped core (WebBrain-LingLoop, tools/gguf_bailingmoe3_loop.py): one block per layer visit
+    if (hparams.loop_n_pass > 1) {
+        ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+        if (!hparams.loop_gate_rank || hparams.n_layer_nextn > 0) {
+            throw std::runtime_error("bailingmoe3: a looped model needs loop.gate_rank and no MTP layers");
+        }
+    }
+
     for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
     }
 
-    switch (hparams.n_layer()) {
+    switch (hparams.n_layer() - hparams.loop_n_extra()) {
         case 24: type = hparams.n_embd == 1536 && hparams.n_expert == 128 ? LLM_TYPE_7_9B_A1_3B : LLM_TYPE_UNKNOWN; break;
         case 42: type = hparams.n_embd == 2560 && hparams.n_expert == 512 ? LLM_TYPE_124B_A5_1B : LLM_TYPE_UNKNOWN; break;
         default: type = LLM_TYPE_UNKNOWN;
@@ -72,12 +80,29 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0;
     const int mtp_flags   = trunk_only ? TENSOR_NOT_REQUIRED : 0;
 
-    for (int il = 0; il < n_layer; ++il) {
+    const bool loop = hparams.loop_n_pass > 1;
+
+    // physical layers (named by their physical index); llama_model_base::load_tensors() shares them with the
+    // later visits of a looped core
+    for (int il = 0; il < n_layer - (int) hparams.loop_n_extra(); ++il) {
         auto & layer = layers[il];
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), { n_embd }, trunk_flags);
 
-        if (hparams.is_recr(il)) {
+        if (loop && il >= (int) hparams.loop_core_start && il < (int) hparams.loop_core_end) {
+            // cross-pass gates of the later passes: before the attention (0) and before the FFN (3)
+            const int64_t n_rank = hparams.loop_gate_rank;
+            static const llm_tensor down[2]   = { LLM_TENSOR_LOOP_ATTN_DOWN,   LLM_TENSOR_LOOP_MLP_DOWN   };
+            static const llm_tensor gain[2]   = { LLM_TENSOR_LOOP_ATTN_GAIN,   LLM_TENSOR_LOOP_MLP_GAIN   };
+            static const llm_tensor forget[2] = { LLM_TENSOR_LOOP_ATTN_FORGET, LLM_TENSOR_LOOP_MLP_FORGET };
+            for (int m = 0; m < 2; ++m) {
+                layer.loop_down[3*m]   = create_tensor(tn(down[m],   "weight", il), { 2*n_embd, n_rank }, 0);
+                layer.loop_gain[3*m]   = create_tensor(tn(gain[m],   "weight", il), { n_rank, n_embd }, 0);
+                layer.loop_forget[3*m] = create_tensor(tn(forget[m], "weight", il), { n_rank, n_embd }, 0);
+            }
+        }
+
+        if (hparams.is_recr(hparams.loop_visit(il))) {
             layer.ssm_q_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_Q, "weight", il), { d_conv, 1, d_inner, 1 }, trunk_flags);
             layer.ssm_k_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_K, "weight", il), { d_conv, 1, d_inner, 1 }, trunk_flags);
             layer.ssm_v_conv = create_tensor(tn(LLM_TENSOR_SSM_CONV1D_V, "weight", il), { d_conv, 1, d_inner, 1 }, trunk_flags);
@@ -121,6 +146,12 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP, "weight", il), { n_embd, hparams.n_ff_shexp }, trunk_flags);
             layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il), { hparams.n_ff_shexp, n_embd }, trunk_flags);
         }
+    }
+
+    if (loop) {
+        // depth-attention queries of the later passes: (attention, FFN) per core layer
+        const int64_t n_query = 2*(hparams.loop_core_end - hparams.loop_core_start);
+        loop_res_query = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY, "weight"), { n_embd, n_query }, 0);
     }
 
     for (int il = n_layer; il < n_layer_all; ++il) {
@@ -298,12 +329,74 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
         }
     };
 
+    // Looped core (WebBrain-LingLoop): the visits [core_start, core_start + n_pass*n_core) run the core layers once
+    // per pass, each pass on its own KV and recurrent state. Every pass restarts from the prelude output. A later
+    // pass reads the previous pass's core outputs through depth attention: per token, a query per core layer and
+    // site (attention, FFN) scores the RMS-normalized outputs (scale 1/sqrt(n_embd)) and the softmax mixes the
+    // raw outputs into a message. A rank-r gate merges the message into the input of that site,
+    //   x' = x - tanh(F d)*x + tanh(G d)*m,  d = D [rms(x); rms(m)],
+    // while the residual stream keeps x.
+    // LLAMA_LOOP_PASSES runs fewer passes (1: the base model, the later visits are skipped); default all
+    const int64_t loop_n_core = hparams.loop_n_pass > 1 ? hparams.loop_core_end - hparams.loop_core_start : 0;
+    const int64_t loop_end    = hparams.loop_core_start + hparams.loop_n_pass*loop_n_core;
+    static const int64_t loop_passes_env = [] {
+        const char * e = getenv("LLAMA_LOOP_PASSES");
+        return e && *e ? (int64_t) atoi(e) : (int64_t) 0;
+    }();
+    const int64_t loop_run = loop_passes_env > 0 ? std::min<int64_t>(loop_passes_env, hparams.loop_n_pass) : hparams.loop_n_pass;
+    ggml_tensor * loop_prelude = nullptr;  // input of the first core visit
+    ggml_tensor * loop_states  = nullptr;  // [k, n_embd, n_tokens]: outputs of the running pass, transposed
+    ggml_tensor * loop_scores  = nullptr;  // [k, 2*n_core, n_tokens]: their scores per query
+    ggml_tensor * loop_values  = nullptr;  // previous pass: loop_states
+    ggml_tensor * loop_weights = nullptr;  // previous pass: softmax weights [n_core, n_tokens, 2*n_core]
+
+    auto loop_message = [&](int64_t j) {
+        ggml_tensor * w = ggml_view_3d(ctx0, loop_weights, loop_n_core, 1, n_tokens,
+                loop_weights->nb[1], loop_weights->nb[1], j*loop_weights->nb[2]);
+        ggml_tensor * msg = ggml_mul_mat(ctx0, loop_values, w); // [n_embd, 1, n_tokens]
+        return ggml_reshape_2d(ctx0, msg, n_embd, n_tokens);
+    };
+
+    auto loop_gate = [&](ggml_tensor * x, ggml_tensor * msg, const llama_layer & layer, int site, int il) {
+        ggml_tensor * d = ggml_concat(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, msg, n_embd, 1, n_tokens), 1);
+        d = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, d, 1e-6f), 2*n_embd, n_tokens);
+        d = ggml_mul_mat(ctx0, layer.loop_down[site], d);
+        ggml_tensor * gain   = ggml_tanh(ctx0, ggml_mul_mat(ctx0, layer.loop_gain[site],   d));
+        ggml_tensor * forget = ggml_tanh(ctx0, ggml_mul_mat(ctx0, layer.loop_forget[site], d));
+        ggml_tensor * out = ggml_add(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, forget, -1.0f, 1.0f), x), ggml_mul(ctx0, gain, msg));
+        cb(out, site == 0 ? "loop_attn_inp" : "loop_ffn_inp", il);
+        return out;
+    };
+
     for (int il = 0; il < n_layer; ++il) {
+        // looped core: position in the pass, pass number
+        const int64_t loop_i    = loop_n_core > 0 && il >= (int) hparams.loop_core_start && il < loop_end ?
+                (il - (int) hparams.loop_core_start) % loop_n_core : -1;
+        const int64_t loop_pass = loop_i >= 0 ? (il - (int) hparams.loop_core_start) / loop_n_core : 0;
+        if (loop_i >= 0 && loop_pass >= loop_run) {
+            continue;
+        }
+        if (loop_i == 0) {
+            if (loop_pass == 0) {
+                loop_prelude = inpL;
+            } else {
+                ggml_tensor * w = ggml_soft_max_ext(ctx0, loop_scores, nullptr, 1.0f/sqrtf((float) n_embd), 0.0f);
+                loop_weights = ggml_cont(ctx0, ggml_permute(ctx0, w, 0, 2, 1, 3));
+                loop_values  = loop_states;
+                loop_states  = nullptr;
+                loop_scores  = nullptr;
+                inpL = loop_prelude;
+            }
+        }
+        ggml_tensor * loop_msg_attn = loop_pass > 0 ? loop_message(2*loop_i)     : nullptr;
+        ggml_tensor * loop_msg_ffn  = loop_pass > 0 ? loop_message(2*loop_i + 1) : nullptr;
+
         res->t_layer_inp[il] = inpL;
 
         const auto & layer = model.layers[il];
         ggml_tensor * inpSA = inpL;
-        ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * cur = build_norm(loop_msg_attn ? loop_gate(inpL, loop_msg_attn, layer, 0, il) : inpL,
+                layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         if (hparams.is_recr(il)) {
@@ -419,7 +512,8 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_norm(loop_msg_ffn ? loop_gate(ffn_inp, loop_msg_ffn, layer, 3, il) : ffn_inp,
+                layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
 
         if (llama_expert_lookahead::point() == llama_expert_lookahead::prediction_point::post_attn) {
             build_lookahead_prediction(ffn_inp, il);
@@ -485,6 +579,15 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
 
         if (llama_expert_lookahead::point() == llama_expert_lookahead::prediction_point::post_moe) {
             build_lookahead_prediction(cur, il);
+        }
+
+        // looped core: keep the output (transposed, the softmax mixes over the visits) and its query scores
+        if (loop_i >= 0 && loop_pass + 1 < loop_run) {
+            ggml_tensor * score = ggml_mul_mat(ctx0, model.loop_res_query, ggml_rms_norm(ctx0, cur, 1e-6f));
+            score = ggml_reshape_3d(ctx0, score, 1, 2*loop_n_core, n_tokens);
+            ggml_tensor * state = ggml_reshape_3d(ctx0, cur, 1, n_embd, n_tokens);
+            loop_scores = loop_scores ? ggml_concat(ctx0, loop_scores, score, 0) : score;
+            loop_states = loop_states ? ggml_concat(ctx0, loop_states, state, 0) : state;
         }
 
         inpL = cur;
