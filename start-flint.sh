@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Flint UD-Q4_K_XL (unsloth/flint-GGUF, release; the GGUF still names itself "Flint Preview") on the GTX 1660 Ti.
+# Flint v1.1 UD-Q4_K_XL (unsloth/flint-v1.1-GGUF, 2026-12-02) on the GTX 1660 Ti.
 # 49 layers, n_embd 2048, 256 experts / 6 used, 2 packed shared experts,
 # 2 dense lead layers. Routed experts are mixed IQ/QK, so they stay CPU mmap.
 #
@@ -21,7 +21,7 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SERVER="${FLINT_SERVER:-$PROJECT_ROOT/build-main-sm75/bin/llama-server}"
-MODEL="${FLINT_MODEL:-$HOME/models/flint/flint-UD-Q4_K_XL.gguf}"
+MODEL="${FLINT_MODEL:-$HOME/models/flint-v1.1/flint-v1.1-UD-Q4_K_XL.gguf}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8081}"
 CONTEXT="${CONTEXT:-8192}"
@@ -73,7 +73,7 @@ unset LLAMA_EXPERT_HOT LLAMA_EXPERT_S LLAMA_EXPERT_PLACEMENT \
   GGML_CUDA_MMVQ_MOE_FUSED_ROWS GGML_CUDA_MMVQ_MOE_PLAIN_ROWS \
   || true
 
-HEAT="${FLINT_HEAT:-$HOME/models/flint/flint-chat-heat.csv}"
+HEAT="${FLINT_HEAT:-$HOME/src/agollm/workers/llama/assets/flint-v1.1-chat-heat.csv}"
 if [[ -f "$HEAT" ]]; then
   export LLAMA_EXPERT_HOT="$HEAT"
   export LLAMA_EXPERT_S=32

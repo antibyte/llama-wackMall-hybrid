@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Fetch unsloth/flint-GGUF UD-Q4_K_XL into $HOME/models/flint.
-# Revision 20468edfc38ab43d6914cc88b08cbecb05d0fc62.
+# Fetch unsloth/flint-v1.1-GGUF UD-Q4_K_XL into $HOME/models/flint-v1.1 (Flint 1.1, 2026-12-02).
+# Revision 3a53d35c54c9cc25c24d535df4d262e10ab04b33.
 set -euo pipefail
 
-DEST="${FLINT_MODEL_DIR:-$HOME/models/flint}"
+DEST="${FLINT_MODEL_DIR:-$HOME/models/flint-v1.1}"
 mkdir -p "$DEST"
 
-out="$DEST/flint-UD-Q4_K_XL.gguf"
-expect=25054688704
-url='https://huggingface.co/unsloth/flint-GGUF/resolve/main/flint-UD-Q4_K_XL.gguf?download=true'
+out="$DEST/flint-v1.1-UD-Q4_K_XL.gguf"
+expect=25105479424
+url='https://huggingface.co/unsloth/flint-v1.1-GGUF/resolve/main/flint-v1.1-UD-Q4_K_XL.gguf?download=true'
 
 if [[ -f "$out" ]] && [[ "$(stat -c%s "$out")" == "$expect" ]]; then
     echo "ok $out"
