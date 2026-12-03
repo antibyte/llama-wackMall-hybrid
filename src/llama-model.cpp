@@ -142,6 +142,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_internlm2(params);
         case LLM_ARCH_MINICPM3:
             return new llama_model_minicpm3(params);
+        case LLM_ARCH_MINICPM5_MOE:
+            return new llama_model_minicpm5_moe(params);
         case LLM_ARCH_GEMMA:
             return new llama_model_gemma(params);
         case LLM_ARCH_GEMMA2:
@@ -3242,6 +3244,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_EXAONE4:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_MINICPM3:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_HUNYUAN_MOE:
