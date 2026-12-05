@@ -3415,6 +3415,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_mhc_merge(params, tensor);
             } break;
+        case GGML_OP_TOP_K_MASK:
+            {
+                ggml_compute_forward_top_k_mask(params, tensor);
+            } break;
+        case GGML_OP_GET_ROWS_MEAN:
+            {
+                ggml_compute_forward_get_rows_mean(params, tensor);
+            } break;
         case GGML_OP_WIN_PART:
             {
                 ggml_compute_forward_win_part(params, tensor);
@@ -3807,6 +3815,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MHC_ROUTE:
         case GGML_OP_MHC_MERGE:
         case GGML_OP_LIGHTNING_INDEXER:
+        case GGML_OP_TOP_K_MASK:
+        case GGML_OP_GET_ROWS_MEAN:
             {
                 n_tasks = n_threads;
             } break;

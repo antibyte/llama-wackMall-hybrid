@@ -71,6 +71,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     r_l.resize(n_layer);
     s_l.resize(n_layer);
+    p_l.resize(n_layer, nullptr);
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -103,6 +104,13 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
+
+        // the PLE conv history uses the same rows (and rollback snapshots) as the conv state
+        if (hparams.n_embd_p() > 0 && hparams.is_ple(i)) {
+            ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_p(), n_rows);
+            ggml_format_name(p, "cache_p_l%d", i);
+            p_l[i] = p;
+        }
     }
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
@@ -754,6 +762,11 @@ size_t llama_memory_recurrent::size_r_bytes() const {
             size_r_bytes += ggml_nbytes(r);
         }
     }
+    for (const auto & p : p_l) {
+        if (p != nullptr) {
+            size_r_bytes += ggml_nbytes(p);
+        }
+    }
 
     return size_r_bytes;
 }
@@ -985,6 +998,22 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             }
         }
     }
+
+    // PLE conv history rows (qwen4exp), after R and S so other models keep their format
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (il >= p_l.size() || p_l[il] == nullptr) continue;
+
+        const int32_t p_type_i = (int32_t) p_l[il]->type;
+        io.write(&p_type_i, sizeof(p_type_i));
+
+        const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.n_embd_p());
+        io.write(&p_size_row, sizeof(p_size_row));
+
+        for (const auto & range : cell_ranges) {
+            const size_t range_size = range.second - range.first;
+            io.write_tensor(p_l[il], range.first * p_size_row, range_size * p_size_row);
+        }
+    }
 }
 
 bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
@@ -1204,6 +1233,30 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
 
+    // PLE conv history rows (qwen4exp), written after R and S
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (il >= p_l.size() || p_l[il] == nullptr) continue;
+
+        int32_t p_type_i_ref;
+        io.read(&p_type_i_ref, sizeof(p_type_i_ref));
+        if ((int32_t) p_l[il]->type != p_type_i_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched p type (%d != %d, layer %d)\n", __func__, (int32_t) p_l[il]->type, p_type_i_ref, il);
+            return false;
+        }
+
+        uint64_t p_size_row_ref;
+        io.read(&p_size_row_ref, sizeof(p_size_row_ref));
+        const size_t p_size_row = ggml_row_size(p_l[il]->type, hparams.n_embd_p());
+        if (p_size_row != p_size_row_ref) {
+            LLAMA_LOG_ERROR("%s: mismatched p row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
+            return false;
+        }
+
+        if (cell_count) {
+            io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
+        }
+    }
+
     return true;
 }
 
@@ -1281,6 +1334,10 @@ ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
 
 ggml_tensor * llama_memory_recurrent_context::get_s_l(int32_t il) const {
     return mem->s_l[il];
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_p_l(int32_t il) const {
+    return (size_t) il < mem->p_l.size() ? mem->p_l[il] : nullptr;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

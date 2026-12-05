@@ -114,6 +114,8 @@ public:
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
+    // qwen4exp PLE conv history, only on layers with a PLE module (hparams.is_ple), else null
+    std::vector<ggml_tensor *> p_l;
 
 private:
     //const llama_model & model;
@@ -173,6 +175,7 @@ public:
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
+    ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
 

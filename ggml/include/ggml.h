@@ -626,6 +626,9 @@ extern "C" {
         GGML_OP_MHC_ROUTE,
         GGML_OP_MHC_MERGE,
 
+        GGML_OP_TOP_K_MASK,
+        GGML_OP_GET_ROWS_MEAN,
+
         GGML_OP_COUNT,
     };
 
@@ -1796,6 +1799,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // as ggml_get_rows, with the result in type: f32, or the type of a when that is f16, bf16 or i32
+    // (a gather that feeds f16 consumers without a cast)
+    GGML_API struct ggml_tensor * ggml_get_rows_type(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            enum ggml_type        type);
+
     // supports 4D a:
     // a     [n_embd, ne1, ne2, ne3]
     // b I32 [n_rows, ne2, ne3, 1]
@@ -2837,11 +2848,21 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * weights);
 
+    // hc_pre_gated (qwen4exp low-rank mixer): x [n_embd, hc, n_tokens], gate [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
+    //   result[i, t] = scale*sum_h x[i, h, t]*sigmoid(gate[i, h, t])
+    //
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gate,
+            float                 scale);
+
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]
     //          -> [n_embd, hc, n_tokens]
     //   result[i, dst, t] = x[i, t]*post[dst, t]
     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
+    //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
     //
     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
             struct ggml_context * ctx,
@@ -2849,6 +2870,45 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // top-k sparse attention mask (ported from upstream ggml-org/llama.cpp): keep the mask cells of the live picks
+    // and of the extra cells, set the rest to -inf
+    //
+    // mask:   [n_kv,    m1,  m2,  m3]  f16 or f32, broadcast to the rows of top_k
+    // top_k:  [n_top,   ne1, ne2, ne3] i32, picks of each row
+    // score:  [n_pick,  ne1, ne2, ne3] f32, can be NULL: a pick is live when its score is above -inf, else every pick is live
+    // blocks: [n_blk,   n_pick]        i32, can be NULL: the member cells of each pick, else a pick is a cell
+    // extra:  [n_extra, ne1, ne2, ne3] i32, can be NULL: cells of each row kept without a pick
+    // res:    [n_kv,    ne1, ne2, ne3] same type as mask
+    //
+    // cells outside [0, n_kv) are ignored, so n_kv serves as the "no cell" sentinel
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // mean of groups of gathered rows (pooled keys): res[:, j] = 1/n_group * sum_k a[:, b[j*n_group + k]]
+    //
+    // a:   [ne0, n_rows]            f32, f16 or bf16, unit stride in dim 0
+    // b:   [n_group*n_out]          i32, row indices into a
+    // res: [ne0, n_out]             f32
+    GGML_API struct ggml_tensor * ggml_get_rows_mean(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int                   n_group);
+
+    // as ggml_get_rows_mean, then RMS-normalized with eps and multiplied by w ([ne0] f32, can be NULL), in one pass
+    GGML_API struct ggml_tensor * ggml_get_rows_mean_rms_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int                   n_group,
+            struct ggml_tensor  * w,
+            float                 eps);
 
     // custom operators
 

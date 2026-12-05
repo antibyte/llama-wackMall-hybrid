@@ -2619,7 +2619,12 @@ void init(const llama_model & model) {
     g_buf_gpu = buf_gpu;
     ggml_backend_buffer_t buf_cpu = ggml_backend_alloc_ctx_tensors_from_buft(g_ctx_cpu, buft_cpu);
     if (!buf_gpu) {
-        TIER_LOG("%s: expert tiering GPU allocation failed (VRAM full), falling back to CPU host execution\n", __func__);
+        if (g_stores.empty()) {
+            // static mode without heat data or hot set: no layer picked an expert
+            TIER_LOG("%s: expert tiering has no hot experts (static mode without heat data), CPU host execution\n", __func__);
+        } else {
+            TIER_LOG("%s: expert tiering GPU allocation failed (VRAM full), falling back to CPU host execution\n", __func__);
+        }
         return;
     }
     ggml_backend_buffer_set_usage(buf_gpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);

@@ -263,6 +263,25 @@ bool llama_hparams::is_mla() const {
     return n_embd_head_k_mla_impl != 0 && n_embd_head_v_mla_impl != 0;
 }
 
+bool llama_hparams::is_ple(uint32_t il) const {
+    if (il < n_layer_all) {
+        return is_ple_impl[il];
+    }
+
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
+}
+
+uint32_t llama_hparams::ple_conv_state() const {
+    if (ple_n_heads == 0 || ple_conv_kernel == 0) {
+        return 0;
+    }
+    return (ple_conv_kernel - 1) * ple_ngram_size;
+}
+
+uint32_t llama_hparams::n_embd_p() const {
+    return ple_conv_state() * std::max<uint32_t>(dsv4_hc_mult, 1) * n_embd;
+}
+
 bool llama_hparams::is_indexer_full(uint32_t il) const {
     if (il < n_layer()) {
         return is_indexer_full_impl[il];

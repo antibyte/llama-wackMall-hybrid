@@ -50,6 +50,7 @@
 #include "ggml-cuda/graph-fusion.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/mhc.cuh"
+#include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/attn-res.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -3430,6 +3431,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GET_ROWS_BACK:
             ggml_cuda_op_get_rows_back(ctx, dst);
             break;
+        case GGML_OP_GET_ROWS_MEAN:
+            ggml_cuda_op_get_rows_mean(ctx, dst);
+            break;
         case GGML_OP_SET_ROWS:
             ggml_cuda_op_set_rows(ctx, dst);
             break;
@@ -3706,6 +3710,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MHC_MERGE:
             ggml_cuda_op_mhc_merge(ctx, dst);
+            break;
+        case GGML_OP_TOP_K_MASK:
+            ggml_cuda_op_top_k_mask(ctx, dst);
             break;
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
@@ -7812,9 +7819,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 case GGML_UNARY_OP_CEIL:
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
-                    // TODO: should become:
-                    //return ggml_is_contiguous_rows(op->src[0]);
-                    return ggml_is_contiguous(op->src[0]);
+                    {
+                        // GGML_CUDA_UNARY_STRIDED: 1 (default) runs non-contiguous inputs with the strided kernel
+                        // (as upstream), 0 sends them to the CPU as before. XIELU has no strided kernel.
+                        static const bool strided = [] {
+                            const char * v = getenv("GGML_CUDA_UNARY_STRIDED");
+                            return !(v && v[0] == '0');
+                        }();
+                        if (ggml_is_contiguous(op->src[0])) {
+                            return true;
+                        }
+                        return strided && ggml_get_unary_op(op) != GGML_UNARY_OP_XIELU &&
+                               (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
+                    }
                 default:
                     return false;
             }
@@ -7935,6 +7952,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GET_ROWS_BACK:
             {
                 return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
+            } break;
+        case GGML_OP_GET_ROWS_MEAN:
+            {
+                const ggml_type t = op->src[0]->type;
+                return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
             } break;
         case GGML_OP_SET_ROWS:
             {
@@ -8134,6 +8156,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_MHC_MERGE:
             // the graph builders check types and unit stride; two streams only
             return op->src[0]->ne[3] == 1;
+        case GGML_OP_TOP_K_MASK:
+            return op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
             if (op->src[0]->ne[1] % 128 != 0) {
@@ -8218,7 +8242,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_POST:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 && (!op->src[3] || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

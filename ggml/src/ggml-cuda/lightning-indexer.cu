@@ -528,6 +528,31 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 32, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
+    } else if (n_embd == 128 && (n_head == 4 || n_head == 8 || n_head == 16)) {
+        // few-head indexers (qwen4exp QSA: 4 heads): vector kernel only
+        constexpr int K_VECS_PER_WARP = 8;
+        constexpr int WARPS_PER_BLOCK = 8;
+        constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+
+#define LIGHTNING_INDEXER_VEC_TYPES(nh)                                              \
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, nh, k, GGML_TYPE_F16)  \
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, nh, k, GGML_TYPE_F32)  \
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, nh, k, GGML_TYPE_BF16) \
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, nh, k, GGML_TYPE_Q8_0) \
+        GGML_ABORT("fatal error");
+
+        if (n_head == 4) {
+            LIGHTNING_INDEXER_VEC_TYPES(4)
+        } else if (n_head == 8) {
+            LIGHTNING_INDEXER_VEC_TYPES(8)
+        } else {
+            LIGHTNING_INDEXER_VEC_TYPES(16)
+        }
+#undef LIGHTNING_INDEXER_VEC_TYPES
     } else {
         GGML_ABORT("fatal error");
     }
@@ -556,7 +581,11 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return false;
     }
 
-    if (neq1 != 64 && neq1 != 32) {
+    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 8 && neq1 != 4) {
+        return false;
+    }
+    // the few-head (vector kernel only) instances cover these K types
+    if (neq1 < 32 && k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_Q8_0) {
         return false;
     }
 

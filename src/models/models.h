@@ -2194,6 +2194,101 @@ struct llama_model_sensenova_loop : public llama_model_qwen35 {
 };
 
 
+class llm_graph_input_qwen4exp_qsa;
+
+// Qwen4 (qwen4exp): Qwen3.5-style Gated DeltaNet / gated attention layers with a MoE, wrapped in
+// 4-stream low-rank hyper-connections, plus a per-layer n-gram hash embedding (PLE) and one MTP block.
+struct llama_model_qwen4exp : public llama_model_base {
+    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+    protected:
+        struct no_build {};
+        graph(const llama_model & model, const llm_graph_params & params, no_build) :
+            llm_build_delta_net_base(params), model(model) {}
+
+        // the mixed [n_embd, T] stream for a block and its [hc, T] scatter logits
+        struct hc_mix {
+            ggml_tensor * cur;
+            ggml_tensor * inject;
+        };
+
+        hc_mix build_hc_mix(
+                ggml_tensor * x,
+                ggml_tensor * w_norm,
+                ggml_tensor * w_down,
+                ggml_tensor * w_up,
+                ggml_tensor * w_inject,
+                ggml_tensor * w_down_inject,
+                int           il);
+
+        ggml_tensor * build_hc_combine(
+                ggml_tensor * residual,
+                ggml_tensor * block_out,
+                ggml_tensor * inject,
+                int           il);
+
+        ggml_tensor * build_layer_attn(
+                llm_graph_input_attn_kv *      inp,
+                ggml_tensor *                  cur,
+                ggml_tensor *                  inp_pos,
+                int *                          sections,
+                int                            il,
+                llm_graph_input_qwen4exp_qsa * qsa = nullptr);
+
+        // Qwen Sparse Attention: the pools, their positions and visibility, shared by the QSA layers
+        // allow_gather: small ubatches may attend over the gathered selected cells (needs an unrotated cache)
+        llm_graph_input_qwen4exp_qsa * build_inp_qsa(const llama_kv_cache_context * mctx_attn, bool allow_gather);
+
+        // the [n_kv, n_tokens] f16 mask that keeps the top pools and the tail of each token, or in gather mode
+        // the I32 [n_sel, n_tokens] selected cells, with their f16 mask in *gather_mask
+        ggml_tensor * build_qsa_sel(
+                llm_graph_input_attn_kv *      inp,
+                llm_graph_input_qwen4exp_qsa * qsa,
+                ggml_tensor *                  cur,
+                ggml_tensor *                  inp_pos,
+                int *                          sections,
+                int                            il,
+                ggml_tensor **                 gather_mask);
+
+        ggml_tensor * build_layer_attn_linear(
+                llm_graph_input_rs * inp,
+                ggml_tensor *        cur,
+                int                  il);
+
+        ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
+
+        ggml_tensor * build_norm_gated(
+                ggml_tensor * input,
+                ggml_tensor * weights,
+                ggml_tensor * gate,
+                int           layer);
+
+        // returns pair of qkv, z
+        std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(ggml_tensor * input, int il);
+
+        ggml_tensor * build_inp_ple(const llama_kv_cache_context * mctx_attn);
+
+        ggml_tensor * build_ple(
+                llm_graph_input_rs * inp,
+                ggml_tensor *        emb,
+                ggml_tensor *        hidden,
+                int                  il);
+
+        const llama_model & model;
+    };
+
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_qwen35moe : public llama_model_base {
     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

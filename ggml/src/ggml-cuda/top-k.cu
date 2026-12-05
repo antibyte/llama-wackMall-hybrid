@@ -286,6 +286,103 @@ static int next_power_of_2(int x) {
 
 #endif                            // CUB_TOP_K_AVAILABLE
 
+// Radix select for rows too long for the bitonic sort (ncols > 1024) when CUB DeviceTopK is missing: one block
+// per row finds the k-th largest key with four 8-bit histogram passes, then compacts the indices (unordered, as
+// ggml_top_k allows). No temporary memory, where the argsort fallback needs pool buffers that grow with the row
+// count (QSA scores of a 64k-context prefill ran the device out of memory).
+// GGML_CUDA_TOPK_RADIX: 1 (default) on, 0 uses the argsort fallback.
+static __device__ __forceinline__ unsigned int top_k_radix_key(const float v) {
+    const unsigned int u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u); // larger float -> larger key
+}
+
+template <int NT>
+static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const int ncols, const int k) {
+    const int     tid = threadIdx.x;
+    const float * x   = src + (int64_t) blockIdx.x * ncols;
+    int         * out = dst + (int64_t) blockIdx.x * k;
+
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int s_prefix;
+    __shared__ unsigned int s_mask;
+    __shared__ int          s_need; // elements equal to the threshold that are still to take
+    __shared__ int          s_gt;
+    __shared__ int          s_eq;
+
+    if (tid == 0) {
+        s_prefix = 0;
+        s_mask   = 0;
+        s_need   = k;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += NT) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        const unsigned int prefix = s_prefix;
+        const unsigned int mask   = s_mask;
+        for (int i = tid; i < ncols; i += NT) {
+            const unsigned int key = top_k_radix_key(x[i]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int          need = s_need;
+            unsigned int cum  = 0;
+            int          b    = 255;
+            for (; b > 0; --b) {
+                if (cum + hist[b] >= (unsigned int) need) {
+                    break;
+                }
+                cum += hist[b];
+            }
+            s_prefix = prefix | ((unsigned int) b << shift);
+            s_mask   = mask | (0xFFu << shift);
+            s_need   = need - (int) cum;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        s_gt = 0;
+        s_eq = 0;
+    }
+    __syncthreads();
+
+    const unsigned int thr  = s_prefix;
+    const int          need = s_need;      // taken from the keys equal to thr
+    const int          n_gt = k - need;    // keys above thr, all taken
+    for (int i = tid; i < ncols; i += NT) {
+        const unsigned int key = top_k_radix_key(x[i]);
+        if (key > thr) {
+            out[atomicAdd(&s_gt, 1)] = i;
+        } else if (key == thr) {
+            const int e = atomicAdd(&s_eq, 1);
+            if (e < need) {
+                out[n_gt + e] = i;
+            }
+        }
+    }
+}
+
+static bool top_k_f32_i32_cuda_radix(const float * src, int * dst, const int64_t ncols, const int64_t nrows, const int64_t k,
+                                     cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_RADIX");
+        return !(e && e[0] == '0');
+    }();
+    if (!enabled || ncols <= 1024 || k > ncols || ncols > INT_MAX || nrows > INT_MAX) {
+        return false;
+    }
+    constexpr int NT = 512;
+    top_k_f32_i32_radix<NT><<<(unsigned int) nrows, NT, 0, stream>>>(src, dst, (int) ncols, (int) k);
+    return true;
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -313,6 +410,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
     if (top_k_f32_i32_cuda_large(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
+        return;
+    }
+    if (top_k_f32_i32_cuda_radix(src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
 #if defined(GGML_CUDA_USE_CUB)

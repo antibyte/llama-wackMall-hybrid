@@ -2855,7 +2855,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
-    const int64_t n_embd  = hparams.n_embd_inp();
+    // an MTP hook batch carries the target's h_nextn rows as embd, n_embd_out wide (n_embd, or n_embd*hc for
+    // hyper-connection models such as qwen4exp); everything else carries input embeddings
+    const bool    mtp_h   = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.token && batch_inp.embd;
+    const int64_t n_embd  = mtp_h ? hparams.n_embd_out() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3671,6 +3674,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_BAILINGMOE3 ||
         model.arch == LLM_ARCH_QWEN35 ||
         model.arch == LLM_ARCH_QWEN35MOE ||
+        model.arch == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
         // a looped core (bailingmoe3 LingLoop) runs its layers once per pass on the same tensors

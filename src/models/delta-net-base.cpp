@@ -469,7 +469,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
 
     const int64_t n_seqs = ubatch.n_seqs;
 
-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+    // the row width comes from the state tensor: equal to n_embd_r() for the conv state, and a second
+    // conv history (qwen4exp PLE, get_p_l) has rows of its own width
+    GGML_ASSERT(conv_states_all->ne[0] == (conv_kernel_size - 1) * conv_channels);
+    ggml_tensor * conv_states = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
     cb(conv_states, "conv_states", il);
 
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);

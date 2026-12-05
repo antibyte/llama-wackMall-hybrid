@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -286,7 +287,7 @@ llama_kv_cache::llama_kv_cache(
 
         const uint32_t n_embd_k_idx = hparams.n_embd_k_idx(il);
         ggml_tensor * k_idx = n_embd_k_idx > 0
-            ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd_k_idx, kv_size, n_stream)
+            ? ggml_new_tensor_3d(ctx, hparams.indexer_kv_type, n_embd_k_idx, kv_size, n_stream)
             : nullptr;
         if (k_idx) {
             ggml_format_name(k_idx, "cache_k_idx_l%d", il);
@@ -364,7 +365,7 @@ llama_kv_cache::llama_kv_cache(
 
         std::string k_idx_log;
         if (memory_size_k_idx > 0) {
-            k_idx_log = format(", K_idx (%s): %7.2f MiB", ggml_type_name(GGML_TYPE_F32), (float) memory_size_k_idx / mib);
+            k_idx_log = format(", K_idx (%s): %7.2f MiB", ggml_type_name(hparams.indexer_kv_type), (float) memory_size_k_idx / mib);
         }
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs)%s%s%s\n", __func__,
@@ -1558,11 +1559,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
-            if (ubatch.is_pos_2d()) {
-                llama_kv_cell_ext ext {
-                    /*.x =*/ ubatch.pos[i + ubatch.n_tokens*2],
-                    /*.y =*/ ubatch.pos[i + ubatch.n_tokens],
-                };
+            {
+                llama_kv_cell_ext ext;
+                if (ubatch.is_pos_2d()) {
+                    ext.x = ubatch.pos[i + ubatch.n_tokens*2];
+                    ext.y = ubatch.pos[i + ubatch.n_tokens];
+                }
+                // embedding input (multimodal) has no token: PLE hashes the image token there, or EOS
+                if (ubatch.token) {
+                    ext.tok = ubatch.token[i];
+                } else if (hparams.ple_n_heads > 0) {
+                    ext.tok = (llama_token) (hparams.ple_image_token_id != 0 ? hparams.ple_image_token_id : hparams.ple_eos_token_id);
+                }
                 cells.ext_set(idx, ext);
             }
 
@@ -3072,6 +3080,11 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
 }
 
 void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    // a graph whose layers all read their own masks leaves this one unallocated (qwen4exp QSA): nothing to fill
+    if (dst == nullptr || dst->buffer == nullptr) {
+        return;
+    }
+
     const uint32_t n_tokens = ubatch->n_tokens;
 
     // a mask in device memory (LLAMA_ATTN_INPUTS_ON_DEVICE) is built in a host copy and uploaded once
@@ -3156,6 +3169,85 @@ void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
     GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
 
     memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+}
+
+void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+    const uint32_t n_tokens = ubatch.n_tokens;
+
+    res.assign((size_t) n_tokens*n, LLAMA_TOKEN_NULL);
+    if (n == 0 || n_tokens == 0) {
+        return;
+    }
+
+    // the position window each sequence needs
+    std::map<llama_seq_id, std::pair<llama_pos, llama_pos>> need;
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        const llama_pos lo = ubatch.pos[i] - (llama_pos) n;
+        const llama_pos hi = ubatch.pos[i] - 1;
+        auto it = need.find(seq_id);
+        if (it == need.end()) {
+            need.emplace(seq_id, std::make_pair(lo, hi));
+        } else {
+            it->second.first  = std::min(it->second.first,  lo);
+            it->second.second = std::max(it->second.second, hi);
+        }
+    }
+
+    for (const auto & [seq_id, range] : need) {
+        const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+        // pos -> (cell, token); when several cells share a position, the highest index wins
+        std::unordered_map<llama_pos, std::pair<uint32_t, llama_token>> found;
+        for (uint32_t c = 0; c < cells.size(); ++c) {
+            if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(c);
+            if (p < range.first || p > range.second) {
+                continue;
+            }
+            auto it = found.find(p);
+            if (it == found.end()) {
+                found.emplace(p, std::make_pair(c, cells.ext_get(c).tok));
+            } else if (c > it->second.first) {
+                it->second = { c, cells.ext_get(c).tok };
+            }
+        }
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] != seq_id) {
+                continue;
+            }
+            for (uint32_t j = 0; j < n; ++j) {
+                const llama_pos p = ubatch.pos[i] - (llama_pos) (n - j);
+                if (p < 0) {
+                    continue;
+                }
+                auto it = found.find(p);
+                if (it != found.end()) {
+                    res[(size_t) i*n + j] = it->second.second;
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::get_seq_cells(llama_seq_id seq_id, uint32_t n_kv, std::vector<std::pair<llama_pos, uint32_t>> & res) const {
+    res.clear();
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    const uint32_t n = std::min<uint32_t>(n_kv, cells.size());
+    for (uint32_t c = 0; c < n; ++c) {
+        if (!cells.is_empty(c) && cells.seq_has(c, seq_id)) {
+            res.emplace_back(cells.pos_get(c), c);
+        }
+    }
+
+    // an append-only sequence is already in order; sort only when it is not
+    if (!std::is_sorted(res.begin(), res.end())) {
+        std::sort(res.begin(), res.end());
+    }
 }
 
 size_t llama_kv_cache::total_size() const {
@@ -3820,8 +3912,16 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
             io.write(&n_seq_id, sizeof(n_seq_id));
 
             if (hparams.n_pos_per_embd() > 1) {
+                // x and y only: the session format predates the token field
                 const llama_kv_cell_ext ext = cells.ext_get(i);
-                io.write(&ext, sizeof(ext));
+                io.write(&ext.x, sizeof(ext.x));
+                io.write(&ext.y, sizeof(ext.y));
+            }
+
+            if (hparams.ple_n_heads > 0) {
+                // PLE models hash the tokens before each new token, so the cells keep them across a restore
+                const llama_token tok = cells.ext_get(i).tok;
+                io.write(&tok, sizeof(tok));
             }
 
             for (const auto & seq_id : seq_ids) {
@@ -3988,10 +4088,17 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             if (hparams.n_pos_per_embd() > 1) {
                 llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
+                io.read(&ext.x, sizeof(ext.x));
+                io.read(&ext.y, sizeof(ext.y));
 
                 ubatch.pos[i + ubatch.n_tokens]   = ext.y;
                 ubatch.pos[i + ubatch.n_tokens*2] = ext.x;
+            }
+
+            // apply_ubatch() below stores the token of each restored cell
+            ubatch.token[i] = LLAMA_TOKEN_NULL;
+            if (hparams.ple_n_heads > 0) {
+                io.read(&ubatch.token[i], sizeof(ubatch.token[i]));
             }
 
             // read the sequence id, but directly discard it - we will use dest_seq_id instead
@@ -4044,9 +4151,15 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             cells.pos_set(i, pos);
 
-            if (hparams.n_pos_per_embd() > 1) {
+            if (hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
-                io.read(&ext, sizeof(ext));
+                if (hparams.n_pos_per_embd() > 1) {
+                    io.read(&ext.x, sizeof(ext.x));
+                    io.read(&ext.y, sizeof(ext.y));
+                }
+                if (hparams.ple_n_heads > 0) {
+                    io.read(&ext.tok, sizeof(ext.tok));
+                }
                 cells.ext_set(i, ext);
             }
 
@@ -4396,6 +4509,14 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+    kv->get_prev_tokens(ubatch, n, res);
+}
+
+void llama_kv_cache_context::get_seq_cells(llama_seq_id seq_id, std::vector<std::pair<llama_pos, uint32_t>> & res) const {
+    kv->get_seq_cells(seq_id, n_kv, res);
 }
 
 const llama_kv_cache::slot_info & llama_kv_cache_context::get_slot_info() const {

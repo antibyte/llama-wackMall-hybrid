@@ -222,6 +222,11 @@ struct llama_layer_nextn {
     struct ggml_tensor * shared_head_head_s    = nullptr;
     struct ggml_tensor * shared_head_head_in_s = nullptr;
     struct ggml_tensor * shared_head_norm      = nullptr;
+
+    // qwen4exp: the MTP block's own low-rank hyper-connection head mixer
+    struct ggml_tensor * hc_head_norm          = nullptr;
+    struct ggml_tensor * hc_head_down          = nullptr;
+    struct ggml_tensor * hc_head_up            = nullptr;
 };
 
 struct llama_layer {
@@ -481,6 +486,27 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_fn    = nullptr;
     struct ggml_tensor * hc_ffn_base  = nullptr;
     struct ggml_tensor * hc_ffn_scale = nullptr;
+    // qwen4exp low-rank hyper-connection mixers (one before the token mixer, one before the MoE);
+    // down_inject is the merged [down | inject] weight, used when the separate ones are absent
+    struct ggml_tensor * hc_attn_norm        = nullptr;
+    struct ggml_tensor * hc_attn_down        = nullptr;
+    struct ggml_tensor * hc_attn_up          = nullptr;
+    struct ggml_tensor * hc_attn_inject      = nullptr;
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
+    struct ggml_tensor * hc_ffn_norm         = nullptr;
+    struct ggml_tensor * hc_ffn_down         = nullptr;
+    struct ggml_tensor * hc_ffn_up           = nullptr;
+    struct ggml_tensor * hc_ffn_inject       = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
+    // qwen4exp merged projections and the per-layer n-gram embedding (PLE) module
+    struct ggml_tensor * wqkv_z             = nullptr;
+    struct ggml_tensor * ssm_beta_alpha_cat = nullptr;
+    struct ggml_tensor * ple_key        = nullptr;
+    struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_norm_key   = nullptr;
+    struct ggml_tensor * ple_norm_query = nullptr;
+    struct ggml_tensor * ple_norm_conv  = nullptr;
+    struct ggml_tensor * ple_conv1d     = nullptr;
     struct ggml_tensor * attn_comp_wkv   = nullptr;
     struct ggml_tensor * attn_comp_wgate = nullptr;
     struct ggml_tensor * attn_comp_ape   = nullptr;
@@ -650,6 +676,11 @@ struct llama_model {
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+
+    // qwen4exp: the final low-rank hyper-connection mixer, which is also the output norm
+    struct ggml_tensor * hc_head_norm = nullptr;
+    struct ggml_tensor * hc_head_down = nullptr;
+    struct ggml_tensor * hc_head_up   = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;

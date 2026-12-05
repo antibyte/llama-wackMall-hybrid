@@ -467,11 +467,18 @@ struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const std::vector<std::pair<size_t, size_t>> & random_ranges) {
         size = file->size();
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
+
+        // bytes outside the random-access ranges: what a prefetch would read
+        size_t random_bytes = 0;
+        for (const auto & r : random_ranges) {
+            random_bytes += std::min(r.second, file->size()) - std::min(r.first, std::min(r.second, file->size()));
+        }
+        const size_t seq_bytes = file->size() - std::min(random_bytes, file->size());
 #ifdef __linux__
         if (!numa) {
             const char * prefetch_env = std::getenv("LLAMA_MMAP_PREFETCH");
@@ -481,10 +488,10 @@ struct llama_mmap::impl {
                 prefetch = 0;
             } else if (!force_on && prefetch) {
                 const size_t avail = llama_mem_available();
-                if (avail > 0 && file->size() > avail) {
+                if (avail > 0 && seq_bytes > avail) {
                     prefetch = 0;
                     LLAMA_LOG_INFO("llama_mmap: file is %.2f GiB and available RAM is %.2f GiB; pages fault from disk\n",
-                            file->size() / 1024.0 / 1024.0 / 1024.0, avail / 1024.0 / 1024.0 / 1024.0);
+                            seq_bytes / 1024.0 / 1024.0 / 1024.0, avail / 1024.0 / 1024.0 / 1024.0);
                 }
             }
         }
@@ -496,7 +503,10 @@ struct llama_mmap::impl {
                 LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                         strerror(errno));
             }
-            flags |= MAP_POPULATE;
+            // MAP_POPULATE would read the random-access ranges in full too
+            if (random_ranges.empty()) {
+                flags |= MAP_POPULATE;
+            }
         }
 #endif
         addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
@@ -504,11 +514,37 @@ struct llama_mmap::impl {
             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
         }
 
-        if (prefetch > 0) {
-            if (posix_madvise(addr, std::min(file->size(), prefetch), POSIX_MADV_WILLNEED)) {
-                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n",
-                        strerror(errno));
+        // page-aligned madvise over [beg, end), clamped to the file
+        auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
+            const size_t page_size = sysconf(_SC_PAGESIZE);
+            beg = beg & ~(page_size - 1);
+            end = std::min((end + page_size - 1) & ~(page_size - 1), file->size());
+            if (beg >= end) {
+                return;
             }
+            if (posix_madvise((char *) addr + beg, end - beg, advice)) {
+                LLAMA_LOG_WARN("warning: posix_madvise(.., %s) failed: %s\n", name, strerror(errno));
+            }
+        };
+
+        if (prefetch > 0) {
+            // WILLNEED on everything up to the prefetch size except the random-access ranges
+            std::vector<std::pair<size_t, size_t>> rr = random_ranges;
+            std::sort(rr.begin(), rr.end());
+            const size_t lim = std::min(file->size(), prefetch);
+            size_t pos = 0;
+            for (const auto & r : rr) {
+                if (r.first > pos) {
+                    advise(pos, std::min(r.first, lim), POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+                }
+                pos = std::max(pos, r.second);
+            }
+            if (pos < lim) {
+                advise(pos, lim, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+            }
+        }
+        for (const auto & r : random_ranges) {
+            advise(r.first, r.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
         if (numa) {
             if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
@@ -578,8 +614,9 @@ struct llama_mmap::impl {
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const std::vector<std::pair<size_t, size_t>> & random_ranges) {
         GGML_UNUSED(numa);
+        GGML_UNUSED(random_ranges);
 
         size = file->size();
 
@@ -642,10 +679,11 @@ struct llama_mmap::impl {
         }
     }
 #else
-    impl(struct llama_file * file, size_t prefetch, bool numa) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const std::vector<std::pair<size_t, size_t>> & random_ranges) {
         GGML_UNUSED(file);
         GGML_UNUSED(prefetch);
         GGML_UNUSED(numa);
+        GGML_UNUSED(random_ranges);
 
         throw std::runtime_error("mmap not supported");
     }
@@ -662,7 +700,8 @@ struct llama_mmap::impl {
     size_t size;
 };
 
-llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa) : pimpl(std::make_unique<impl>(file, prefetch, numa)) {}
+llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa, const std::vector<std::pair<size_t, size_t>> & random_ranges)
+    : pimpl(std::make_unique<impl>(file, prefetch, numa, random_ranges)) {}
 
 llama_mmap::~llama_mmap() {
     if (host_reg_addr && host_unreg_fn) {

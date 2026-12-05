@@ -2296,6 +2296,183 @@ struct test_get_rows : public test_case {
     }
 };
 
+// GGML_OP_GET_ROWS with an f16 result (ggml_get_rows_type)
+struct test_get_rows_type : public test_case {
+    const ggml_type type;
+    const ggml_type type_dst;
+    const int n; // cols
+    const int m; // rows
+    const int r; // rows to get
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, type_dst, n, m, r);
+    }
+
+    test_get_rows_type(ggml_type type = GGML_TYPE_F16, ggml_type type_dst = GGML_TYPE_F16, int n = 512, int m = 300, int r = 77)
+        : type(type), type_dst(type_dst), n(n), m(m), r(r) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * in = ggml_new_tensor_2d(ctx, type, n, m);
+        ggml_set_name(in, "in");
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, r);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * out = ggml_get_rows_type(ctx, in, rows, type_dst);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(r);
+                for (int i = 0; i < r; i++) {
+                    data[i] = rand() % m;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, r * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_GET_ROWS_MEAN
+struct test_get_rows_mean : public test_case {
+    const ggml_type type;
+    const int n;       // cols
+    const int m;       // rows of the source
+    const int n_group; // rows per mean
+    const int n_out;   // means
+    const int mode;    // 0 mean, 1 mean + rms norm, 2 mean + rms norm * w
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, n, m, n_group, n_out, mode);
+    }
+
+    test_get_rows_mean(ggml_type type = GGML_TYPE_F16, int n = 128, int m = 4096, int n_group = 4, int n_out = 1000, int mode = 2)
+        : type(type), n(n), m(m), n_group(n_group), n_out(n_out), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * in = ggml_new_tensor_2d(ctx, type, n, m);
+        ggml_set_name(in, "in");
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_group*n_out);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * out;
+        if (mode == 0) {
+            out = ggml_get_rows_mean(ctx, in, rows, n_group);
+        } else {
+            ggml_tensor * w = nullptr;
+            if (mode == 2) {
+                w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+                ggml_set_name(w, "w");
+            }
+            out = ggml_get_rows_mean_rms_norm(ctx, in, rows, n_group, w, 1e-6f);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data((size_t) n_group*n_out);
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % m;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_TOP_K_MASK
+struct test_top_k_mask : public test_case {
+    const ggml_type type;
+    const int n_kv;
+    const int m1;      // mask rows, broadcast to the n_rows rows of top_k
+    const int n_rows;
+    const int n_top;
+    const int kblk;    // cells per pick (blocks), 0 = a pick is a cell
+    const int n_extra; // 0 = no extra cells
+    const bool score;  // dead picks have a score of -inf
+
+    std::string vars() override {
+        return VARS_TO_STR8(type, n_kv, m1, n_rows, n_top, kblk, n_extra, score);
+    }
+
+    test_top_k_mask(ggml_type type = GGML_TYPE_F16, int n_kv = 1024, int m1 = 1, int n_rows = 8, int n_top = 64,
+            int kblk = 4, int n_extra = 8, bool score = true)
+        : type(type), n_kv(n_kv), m1(m1), n_rows(n_rows), n_top(n_top), kblk(kblk), n_extra(n_extra), score(score) {}
+
+    int n_pick() const { return kblk > 0 ? n_kv/kblk : n_kv; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, type, n_kv, m1);
+        ggml_set_name(mask, "mask");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_rows);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * sc = nullptr;
+        if (score) {
+            sc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pick(), n_rows);
+            ggml_set_name(sc, "score");
+        }
+        ggml_tensor * blocks = nullptr;
+        if (kblk > 0) {
+            blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kblk, n_pick());
+            ggml_set_name(blocks, "blocks");
+        }
+        ggml_tensor * extra = nullptr;
+        if (n_extra > 0) {
+            extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, n_rows);
+            ggml_set_name(extra, "extra");
+        }
+        ggml_tensor * out = ggml_top_k_mask(ctx, mask, top_k, sc, blocks, extra);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            const size_t n = ggml_nelements(t);
+            if (name == "mask") {
+                // causal-style mask: finite values, some cells already -inf
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                std::vector<float> f(n);
+                for (size_t i = 0; i < n; i++) {
+                    f[i] = gen() % 8 == 0 ? -INFINITY : dis(gen);
+                }
+                if (type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(n);
+                    ggml_fp32_to_fp16_row(f.data(), h.data(), n);
+                    ggml_backend_tensor_set(t, h.data(), 0, n*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, f.data(), 0, n*sizeof(float));
+                }
+            } else if (name == "score") {
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                std::vector<float> f(n);
+                for (size_t i = 0; i < n; i++) {
+                    f[i] = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                }
+                ggml_backend_tensor_set(t, f.data(), 0, n*sizeof(float));
+            } else if (t->type == GGML_TYPE_I32) {
+                // picks index blocks (or cells); cells may be the n_kv sentinel or out of range
+                const int hi = name == "top_k" ? n_pick() : n_kv;
+                std::vector<int32_t> d(n);
+                for (size_t i = 0; i < n; i++) {
+                    const uint32_t r = gen();
+                    d[i] = name != "top_k" && r % 16 == 0 ? (r % 32 == 0 ? n_kv : -1) : (int32_t) (r % hi);
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, n*sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_GET_ROWS_BACK
 struct test_get_rows_back : public test_case {
     const ggml_type type;
@@ -8868,6 +9045,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (bool v : {false, true}) {
             test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 256, 5, 4, b, 1, v));
         }
+    }
+
+    test_cases.emplace_back(new test_get_rows_type(GGML_TYPE_F16, GGML_TYPE_F16, 512, 300, 77));
+    test_cases.emplace_back(new test_get_rows_type(GGML_TYPE_F16, GGML_TYPE_F16, 512, 60000, 2304));
+    test_cases.emplace_back(new test_get_rows_type(GGML_TYPE_F16, GGML_TYPE_F32, 512, 300, 77));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int mode : {0, 1, 2}) {
+            test_cases.emplace_back(new test_get_rows_mean(type, 128, 4096, 4, 1000, mode));
+        }
+        test_cases.emplace_back(new test_get_rows_mean(type, 96, 300, 3, 17, 2));
+        test_cases.emplace_back(new test_get_rows_mean(type, 128, 65536, 4, 16384, 2));
+    }
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_top_k_mask(type));
+        test_cases.emplace_back(new test_top_k_mask(type, 1024, 8, 8, 64, 4, 8, true));
+        test_cases.emplace_back(new test_top_k_mask(type, 777, 1, 5, 32, 0, 0, false));
+        test_cases.emplace_back(new test_top_k_mask(type, 777, 1, 5, 32, 0, 3, true));
+        test_cases.emplace_back(new test_top_k_mask(type, 8192, 1, 16, 512, 4, 259, true));
     }
 
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));

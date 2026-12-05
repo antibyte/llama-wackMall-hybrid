@@ -638,3 +638,81 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
 }
+
+// GGML_OP_GET_ROWS_MEAN: one warp per output row averages n_group gathered rows, then optionally
+// RMS-normalizes the mean and multiplies it by w. Rows of a are read with unit stride in dim 0.
+template <typename src_t>
+static __global__ void k_get_rows_mean(
+        const char * __restrict__ src0, const int32_t * __restrict__ idx, const float * __restrict__ w,
+        float * __restrict__ dst, const int ne0, const int n_out, const int n_group, const size_t nb01,
+        const size_t nb1, const float eps, const int norm) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    if (row >= n_out) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    float * d = (float *) ((char *) dst + (int64_t) row*nb1);
+    const int32_t * ri = idx + (int64_t) row*n_group;
+    const float inv = 1.0f/(float) n_group;
+
+    float sumsq = 0.0f;
+    for (int i = lane; i < ne0; i += WARP_SIZE) {
+        float acc = 0.0f;
+        for (int k = 0; k < n_group; ++k) {
+            const src_t * s = (const src_t *) (src0 + (int64_t) ri[k]*nb01);
+            acc += ggml_cuda_cast<float>(s[i]);
+        }
+        acc *= inv;
+        d[i] = acc;
+        sumsq += acc*acc;
+    }
+    if (!norm) {
+        return;
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    const float scale = rsqrtf(sumsq/(float) ne0 + eps);
+    for (int i = lane; i < ne0; i += WARP_SIZE) {
+        d[i] *= scale*(w ? w[i] : 1.0f);
+    }
+}
+
+void ggml_cuda_op_get_rows_mean(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * w    = dst->src[2];
+
+    GGML_ASSERT(src1->type == GGML_TYPE_I32 && ggml_is_contiguous(src1));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
+
+    const int   n_group = ggml_get_op_params_i32(dst, 0);
+    const float eps     = ggml_get_op_params_f32(dst, 1);
+    const int   norm    = ggml_get_op_params_i32(dst, 2);
+
+    const int ne0   = (int) src0->ne[0];
+    const int n_out = (int) dst->ne[1];
+
+    constexpr int rows_per_block = 4;
+    const dim3 block(WARP_SIZE, rows_per_block, 1);
+    const dim3 grid((n_out + rows_per_block - 1)/rows_per_block, 1, 1);
+    cudaStream_t stream = ctx.stream();
+
+    const char    * s = (const char *) src0->data;
+    const int32_t * i = (const int32_t *) src1->data;
+    const float   * wd = w ? (const float *) w->data : nullptr;
+    float         * d = (float *) dst->data;
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            k_get_rows_mean<float><<<grid, block, 0, stream>>>(s, i, wd, d, ne0, n_out, n_group, src0->nb[1], dst->nb[1], eps, norm);
+            break;
+        case GGML_TYPE_F16:
+            k_get_rows_mean<half><<<grid, block, 0, stream>>>(s, i, wd, d, ne0, n_out, n_group, src0->nb[1], dst->nb[1], eps, norm);
+            break;
+        case GGML_TYPE_BF16:
+            k_get_rows_mean<nv_bfloat16><<<grid, block, 0, stream>>>(s, i, wd, d, ne0, n_out, n_group, src0->nb[1], dst->nb[1], eps, norm);
+            break;
+        default:
+            GGML_ABORT("get_rows_mean: unsupported type %s", ggml_type_name(src0->type));
+    }
+}

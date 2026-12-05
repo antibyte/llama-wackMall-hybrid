@@ -264,6 +264,15 @@ public:
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
 
+    // the tokens of the n positions before each ubatch token in its sequence, oldest first:
+    // res[i*n + j] is the token at pos[i] - (n - j), LLAMA_TOKEN_NULL where the cache has none.
+    // apply_ubatch() has stored this ubatch already, so its own tokens count as predecessors.
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    // the (pos, cell) pairs of sequence seq_id among the first n_kv cells of its stream, sorted by position
+    // then cell (qwen4exp Qwen Sparse Attention pools consecutive cells in this order)
+    void get_seq_cells(llama_seq_id seq_id, uint32_t n_kv, std::vector<std::pair<llama_pos, uint32_t>> & res) const;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -385,6 +394,7 @@ private:
 
     size_t total_size() const;
 
+
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
     size_t size_k_idx_bytes() const;
@@ -462,6 +472,9 @@ public:
 
     uint32_t get_n_kv() const;
     const llama_kv_cache::slot_info & get_slot_info() const;
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+    // the cells of seq_id within this context's view (get_n_kv()), sorted by (pos, cell)
+    void get_seq_cells(llama_seq_id seq_id, std::vector<std::pair<llama_pos, uint32_t>> & res) const;
     bool has_kvflash() const;
     KvFlashStreamUser * kvflash_stream_prepare(int il, int n_head, int n_head_kv, int head_dim, float scale, int n_tokens) const;
 

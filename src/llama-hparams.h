@@ -3,11 +3,14 @@
 #include "llama.h"
 
 #include <array>
+#include <bitset>
 #include <cassert>
 
 // bump if necessary
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 512 // Qwen3 Next
+#define LLAMA_MAX_PLE_NGRAM 8  // qwen4exp
+#define LLAMA_MAX_PLE_HEADS 64 // qwen4exp
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
@@ -268,6 +271,8 @@ struct llama_hparams {
     uint32_t indexer_local_blocks = 0;
     // MSA stores its indexer keys in the main KV cache (k_idx tensors);
     bool indexer_kv = false;
+    // storage type of those k_idx rows (qwen4exp QSA may store them as F16)
+    ggml_type indexer_kv_type = GGML_TYPE_F32;
 
     // Indexer is "full" (1) or "shared" (0)
     // Shared indexers reuse top-k from previous full layer
@@ -282,6 +287,26 @@ struct llama_hparams {
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+
+    // qwen4exp hyper-connections: rank of the low-rank mixer (DeepSeek-V4 leaves it 0)
+    uint32_t hc_low_rank = 0;
+
+    // qwen4exp Qwen Sparse Attention: the indexer pools the keys of blocks of indexer_kpool cells
+    // (the shared compress ratio of the QSA layers); 0 means dense attention
+    uint32_t indexer_kpool = 0;
+
+    // qwen4exp per-layer n-gram hash embeddings (PLE)
+    uint32_t ple_ngram_size      = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_conv_kernel     = 0;
+    uint32_t ple_n_heads         = 0; // (ngram_size - 1) * heads_per_ngram
+    uint32_t ple_head_dim        = 0;
+    uint32_t ple_eos_token_id    = 0;
+    uint32_t ple_image_token_id  = 0; // 0 falls back to EOS
+    std::bitset<LLAMA_MAX_LAYERS> is_ple_impl;
+    std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> ple_layer_multipliers = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_offsets      = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_vocab_sizes  = {};
 
     // qwen3vl deepstack
     // When parsed from GGUF, this implies the first N layers consume the first
@@ -349,6 +374,15 @@ struct llama_hparams {
     bool is_swa(uint32_t il) const;
 
     bool is_indexer_full(uint32_t il) const;
+
+    // qwen4exp: whether the layer carries the PLE module
+    bool is_ple(uint32_t il) const;
+
+    // PLE conv history columns per channel: (kernel - 1) * ngram_size; 0 without PLE
+    uint32_t ple_conv_state() const;
+
+    // PLE conv history floats per sequence: history columns * hc streams * n_embd
+    uint32_t n_embd_p() const;
 
     void set_recr_pattern(uint32_t n_pattern, bool dense_first = false);
 

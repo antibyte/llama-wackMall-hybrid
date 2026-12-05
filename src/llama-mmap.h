@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 #include <cstdio>
 
 struct llama_file;
@@ -44,7 +45,10 @@ private:
 
 struct llama_mmap {
     llama_mmap(const llama_mmap &) = delete;
-    llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false);
+    // random_ranges: [first, last) byte ranges of the file read by scattered row lookups (huge embedding
+    // tables); they are not prefetched and fault without readahead
+    llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
+               const std::vector<std::pair<size_t, size_t>> & random_ranges = {});
     ~llama_mmap();
 
     size_t size() const;
