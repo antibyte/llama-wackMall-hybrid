@@ -2242,7 +2242,10 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // Qwen Sparse Attention: the pools, their positions and visibility, shared by the QSA layers
         // allow_gather: small ubatches may attend over the gathered selected cells (needs an unrotated cache)
-        llm_graph_input_qwen4exp_qsa * build_inp_qsa(const llama_kv_cache_context * mctx_attn, bool allow_gather);
+        // il_ref: an attention layer held by mctx_attn (the trunk's first one, or the MTP block)
+        // hybrid: mctx_attn is the attention part of the trunk's hybrid memory, else the MTP draft's own cache
+        llm_graph_input_qwen4exp_qsa * build_inp_qsa(const llama_kv_cache_context * mctx_attn, bool allow_gather,
+                int il_ref, bool hybrid);
 
         // the [n_kv, n_tokens] f16 mask that keeps the top pools and the tail of each token, or in gather mode
         // the I32 [n_sel, n_tokens] selected cells, with their f16 mask in *gather_mask
