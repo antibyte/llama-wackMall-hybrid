@@ -4549,6 +4549,15 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 
                     if (!found && src != staged_src) {
                         is_ok = false;
+                        // GGML_CUDA_FUSION_RANGE_TRACE: print each fusion this check rejects (they depend on the
+                        // allocation, so a graph change elsewhere can move them); a topk-moe that then runs on
+                        // staged logits is printed too
+                        static const bool trace = getenv("GGML_CUDA_FUSION_RANGE_TRACE") != nullptr;
+                        if (trace) {
+                            fprintf(stderr, "fusion range reject: start %d %s (%s) dst %s src %s (%s)\n", node_idx,
+                                    ggml_op_desc(cgraph->nodes[node_idx]), cgraph->nodes[node_idx]->name, dst->name,
+                                    src->name, ggml_op_desc(src));
+                        }
                         break;
                     }
                 }
@@ -4899,6 +4908,45 @@ static int ggml_cuda_moe_combine_fusion(
     return n_ops - 1;
 }
 
+// GGML_CUDA_TOPK_MOE_STAGE: 1 (default) lets a topk-moe fusion run when its outputs overlap the router logits.
+// The allocator hands the logits' memory to the weights or ids once the gating activation has read them; with more
+// than one row a row's outputs can land in a row another block still reads, so the memory check rejects the fusion
+// and the layer runs unfused - in as many layers as the layout happens to give (Qwen4 30k verify: varied with any
+// graph change). Staging copies the logits to a pool buffer the fused kernel reads instead. 0 keeps the rejection.
+static bool ggml_cuda_topk_moe_stage_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_CUDA_TOPK_MOE_STAGE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+// the memory check of a topk-moe fusion; on a clash with the logits only, copy them to buf and point *src at the copy
+static bool ggml_cuda_topk_moe_check_ranges(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx,
+                                            int n_ops, const int * out_nodes, const ggml_tensor * logits,
+                                            ggml_cuda_pool_alloc<char> & buf, ggml_tensor & staged, const ggml_tensor ** src) {
+    *src = logits;
+    if (ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 2, /*is_topk_moe=*/true)) {
+        return true;
+    }
+    if (!ggml_cuda_topk_moe_stage_enabled() || !ggml_is_contiguous(logits) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 2, /*is_topk_moe=*/true, logits)) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(logits);
+    buf.alloc(nbytes);
+    CUDA_CHECK(cudaMemcpyAsync(buf.get(), logits->data, nbytes, cudaMemcpyDeviceToDevice, ctx.stream()));
+    staged      = *logits;
+    staged.data = buf.get();
+    *src        = &staged;
+    static std::atomic<bool> logged{false};
+    if (getenv("GGML_CUDA_TOPK_MOE_TRACE") && !logged.exchange(true)) {
+        fprintf(stderr, "ggml_cuda: topk-moe fusion reads staged logits (outputs overlap them, %lld rows)\n",
+                (long long) ggml_nrows(logits));
+    }
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -4989,8 +5037,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ops[j] = cgraph->nodes[i + j]->op;
             }
             int out_nodes[2] = { match.ids_idx, match.weights_idx };
+            ggml_cuda_pool_alloc<char> staged_buf(cuda_ctx->pool());
+            ggml_tensor                staged_logits;
+            const ggml_tensor *        logits_src = match.logits;
             if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, (int) ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
+                    ggml_cuda_topk_moe_check_ranges(*cuda_ctx, cgraph, i, (int) ops.size(), out_nodes, match.logits,
+                                                    staged_buf, staged_logits, &logits_src)) {
                 gargs.weight_eps = ggml_cuda_moe_weight_eps();
                 static std::atomic<bool> logged{false};
                 if (getenv("GGML_CUDA_TOPK_MOE_TRACE") && !logged.exchange(true)) {
@@ -4998,7 +5050,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                             (int) match.logits->ne[1], match.n_nodes,
                             (int) gargs.prob_bias, (int) gargs.norm, (int) gargs.scale);
                 }
-                ggml_cuda_op_topk_moe_grouped(*cuda_ctx, match.logits, match.weights, match.ids,
+                ggml_cuda_op_topk_moe_grouped(*cuda_ctx, logits_src, match.weights, match.ids,
                                               match.clamp, match.scale, match.bias, gargs);
                 return match.n_nodes - 1;
             }
@@ -5019,6 +5071,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
         if (can_fuse) {
             const ggml_tensor * logits  = node->src[0];
+            ggml_cuda_pool_alloc<char> staged_buf(cuda_ctx->pool());
+            ggml_tensor                staged_logits;
+            const ggml_tensor *        logits_src = logits;
             ggml_tensor *       weights = nullptr;
             ggml_tensor *       ids     = nullptr;
             const ggml_tensor * bias    = nullptr;
@@ -5063,8 +5118,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
+                        ggml_cuda_topk_moe_check_ranges(*cuda_ctx, cgraph, i, (int) ops.size(), out_nodes, logits,
+                                                        staged_buf, staged_logits, &logits_src)) {
+                    ggml_cuda_op_topk_moe(*cuda_ctx, logits_src, weights, ids, clamp, scale, bias, args);
                     return ops.size() - 1;
                 }
             } else if (!args.norm && !args.prob_bias) {
@@ -5078,8 +5134,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 int out_nodes[2] = { i + 1, i + 5 };
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, /*is_topk_moe=*/true)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, clamp, scale, bias, args);
+                        ggml_cuda_topk_moe_check_ranges(*cuda_ctx, cgraph, i, (int) ops.size(), out_nodes, logits,
+                                                        staged_buf, staged_logits, &logits_src)) {
+                    ggml_cuda_op_topk_moe(*cuda_ctx, logits_src, weights, ids, clamp, scale, bias, args);
                     return ops.size() - 1;
                 }
             }
