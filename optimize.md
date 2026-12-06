@@ -1,3 +1,51 @@
+# Qwen4-35B-A3B: Hot-Set im MTP-Verify, Q6_K-Requant beim Laden, Qwen3.6-Knoepfe und ngram-Drafts vom 2026-12-06
+
+**Ergebnis: Auf 12 gemischten Prompts laeuft Qwen4 mit 32,7 statt 29,7 t/s (+10 %). Nach einem 30k-Prompt sind es 31,6 statt 27,6 (+15 %), nach 62k 31,2 (frueher 27,7 nach 55k). Die ngram-mod-Kopierdrafts vor dem MTP-Draft bringen auf dem Edit-Korpus 38,0 statt 31,6 t/s (+20 %), auf den Edits allein +21 bis +43 %. Code und Prosa verlieren nichts. Die Endkonfiguration heisst hier FA2. Die +20 % werden also bei Edits und langem Kontext erreicht, bei kurzen gemischten Prompts nicht. Preis: KLD 0,0348 statt 0,0330 gegen die Upstream-Logits (Upstream-Eigenrauschen 0,025-0,033). Hauptlever ist `LLAMA_EXPERT_TMAX=2`: Bisher liefen die 2-Token-Verify-Batches des MTP an den heissen Experten vorbei.**
+
+| 12 gemischte Prompts x 384 Tokens, verschachtelt (Sweep 11) | S | Runde 1 | Runde 2 | Mittel | Schritt |
+|---|---|---|---|---|---|
+| Rezept bisher (TMAX 1) | 8 | 30,91 | 28,42 | 29,66 | 59,6 ms |
+| **FA2**: TMAX 2 + Requant + Knoepfe, f16-KV | 10 | 32,32 | 33,04 | **32,68 (+10,2 %)** | 54,5 ms |
+| FB5: wie FA2, dazu q8_0-KV | 15 | 33,29 | 33,93 | 33,61 (+13,3 %) | 52,8 ms |
+
+| Decode nach langem Prompt | 30k (2 Wdh.) | 62k (1 Wdh.) |
+|---|---|---|
+| Rezept bisher | 27,59 (pp 198) | 27,7 nach 55k (Messung 2026-12-04) |
+| **FA2** (S 10) | **31,60** (pp 201) | **31,24** (pp 172) |
+| FA2 mit Reserve 384 MiB (S 11) | - | 32,50 |
+| FB5 (q8_0-KV, S 15) | 28,69 | 24,97 |
+
+| Edit-Korpus, 4 Prompts x 1536 Tokens (Sweep 12) | edit_go | edit_ts | code | prose | Mittel |
+|---|---|---|---|---|---|
+| Rezept bisher, Wdh. 0 / 1 | 32,9 / 33,1 | 32,9 / 32,9 | 29,2 / 31,6 | 28,9 / 31,5 | 31,61 |
+| **FA2 + ngram-mod**, Wdh. 0 / 1 | 44,5 / 49,6 | 36,6 / 43,2 | 31,7 / 32,9 | 32,9 / 32,3 | **37,96 (+20 %)** |
+
+Wiederholung 1 profitiert beim ngram-Pool von der Ausgabe aus Wiederholung 0. Fuer neue Edits ist Wiederholung 0 die ehrlichere Zahl: +35 % edit_go, +11 % edit_ts. Kontrolllauf mit dem fertigen Rezept ohne Zusatz-Env, 768 Tokens: 38,6 t/s, S 10, Requant 0,94 s aus dem Cache.
+
+| KLD gegen Upstream-Logits (`llama-perplexity`, ctx 4096) | KLD | gleicher Top-Token |
+|---|---|---|
+| Fork bisher | 0,0330 | 91,0 % |
+| **output.weight + Shared-Experten Q6_K (eingebaut)** | **0,0348** | 90,3 % |
+| nur output.weight Q6_K / nur Shared-Experten Q6_K | 0,0336 / 0,0341 | 90,5 / 90,7 % |
+| nur Attention Q6_K / nur Hyper-Connections Q6_K | 0,0425 / 0,0431 | 90,1 / 90,1 % |
+| alle dichten Tensoren Q6_K / Q5_K | 0,0507 / 0,0977 | 89,1 / 85,3 % |
+| alle Q6_K, output Q4_K | 0,0616 | 85,8 % |
+| q8_0-KV | 0,0324 | 91,2 % |
+
+- **TMAX 2.** `LLAMA_EXPERT_TMAX` ist die groesste Batchgroesse, die ueber die Tier-Stores (heisse Experten auf der GPU, `moe_cold` auf der CPU) laeuft. Mit MTP n_max 1 ist fast jeder Ziel-Decode ein 2-Token-Verify. Mit TMAX 1 lief der durch das normale CPU-`mul_mat_id`, das Hot-Set lag brach. TMAX 17 fuer die ngram-Verify-Batches verliert (Edit-Korpus 37,9 gegen 39,1 t/s).
+- **Requant beim Laden (`LLAMA_TENSOR_REQUANTIZE`, neu im Loader).** Format `regex=typ,...`, z. B. `^output\.weight$|blk\.[0-9]+\.ffn_(gate|up|down)_shexp\.=q6_K`. Es gilt nur fuer Tensoren, die auf einem Nicht-Host-Puffer landen. Uebersprungen werden `_exps`, duplizierte Tensoren, Typen mit imatrix-Pflicht, nicht teilbare Zeilen und jede Hochkonvertierung (Zielzeile nicht kleiner). Die Konvertierung laeuft mehrfaedig (`LLAMA_TENSOR_REQUANTIZE_THREADS`, 0 = alle Kerne) und wird in `LLAMA_TENSOR_REQUANTIZE_CACHE` abgelegt (Default `~/.cache/llama.cpp/requant`, `0` = aus). Der Dateiname traegt einen 64-bit-Hash ueber Quelldaten und Metadaten. Geschrieben wird ueber eine Temp-Datei mit Zufallsnamen und `rename`. Eingebaut: 121 Tensoren 643 -> 496 MiB, aus dem Cache in 0,85-0,94 s, ohne Cache ~2,5 s. Das frei werdende VRAM hebt das Auto-Fit von S 8 auf 10. Die alte Variante nur fuer output.weight (`LLAMA_OUTPUT_REQUANTIZE`, CPU-Platzierung) ist ersetzt, ihr Patch liegt unter `benchmark-results/qwen4-35b-a3b-20261204/output-requant-llama-model.patch`.
+- **Die Qwen3.6-/Ling-tiny-Knoepfe (auf Wunsch geprueft).** Bitgleich und uebernommen. Sweep 1 (Schrittzeit gegen Basis): Concat-Fusionen -1,9 %, GDN-Fusionen -1,4 %, q8_1-Wiederverwendung -1,0 %, MoE-Fusionen -0,6 %. Sweep 3: MMVQ-Zeilenzahlen -2,1 %, `LLAMA_GRAPH_SMALL_*` -1,4 %. Schlechter und draussen: das Qwen3.6-Paket aus Warm-Slots, BW-Profil, async Prefetch, Reserve 250 und Adapt ohne CUDA-Graphs (+2,2 %), dazu CPU-Row-Reuse/Multi-Row und Alloc-Shrink (+2,5 %). Threads 16 kosten +6,6 %, 12 bringen nichts Messbares, es bleibt bei 8.
+- **MTP-Catch-up aufschieben (`LLAMA_MTP_DEFER_PROCESS`, `LLAMA_MTP_DEFER_MAX`).** Kleine Ziel-Batches decodieren ihre MTP-Catch-up-Zeilen nicht sofort, sie gehen in den naechsten Draft-Decode. Fehler gefunden: Zeilen vom Ende der vorigen Anfrage blieben stehen. Der Flush vor dem ersten Prefill-Batch der neuen Anfrage setzte Positionen ueber deren Anfang, also "inconsistent sequence positions" zweimal je Anfrage, und die Ausgabe wich ab. Jetzt verwirft jeder Batch die zurueckgestellten Zeilen ab seiner ersten Position. Danach gibt es keine Fehlermeldung mehr, die Ausgaben mit und ohne Aufschub sind gleich (12/12 SHA). Verschachtelter A/B mit FA2 (Sweep 13): 32,85 / 32,46 gegen 31,68 / 31,71 t/s, Schritt -2,9 %.
+- **q8_0-KV.** Sie ist KLD-neutral und gibt S 15, kurz +3 %. Der Decode wird aber bei langem Kontext langsamer, auch mit `GGML_CUDA_FA_QUANT_TILE_MIN_KV=1024`: 30k -9 %, 62k -20 %. Qwen4 implementiert mit langen Kontexten, deshalb bleibt f16.
+- **VRAM-Reserve.** 250 MiB fuehrt zu OOM im ersten 30k-Ubatch (f16) bzw. bei 52k (q8_0). 384 MiB lief mit 62k (S 11; 32,5 gegen 31,2 t/s ist eine Einzelmessung und liegt im Rauschen). Das Rezept setzt 512 ausdruecklich.
+- **Weitere Absagen.** Hugepages/THP: Ein Mikrobenchmark der kalten Expertenlesung zeigt ~40 GB/s mit und ohne, perf zeigt keinen dTLB-Engpass. Reduzierter Vokabular-Kopf fuer den Draft, MTP n_max 2 und output Q4_K brachten ebenfalls nichts.
+- **Wohin die Zeit jetzt geht.** nsys eines Decode-Schritts: je Layer ~1,05-1,2 ms. Die CPU rechnet die kalten Experten ~0,5 ms, waehrend die GPU nach dem Hot-Expert-Graph wartet. Danach rechnet die GPU Kombination, Attention und Router des naechsten Layers (~0,28 ms Sync), und die CPU wartet auf das Routing. Kopien ~50 us (H2D 128 KiB, D2H 16 KiB). Die Abhaengigkeit Router -> kalte Experten serialisiert CPU und GPU. Mehr Ueberlappung braeuchte vorhergesagtes Routing; das ist nicht versucht.
+- **ngram-mod-Drafts.** `ngram-mod,draft-mtp` mit n-match 16, n-min 8, n-max 16 wie bei Qwen3.6. Mit ngram-Drafts unterscheiden sich die Greedy-Ausgaben zwischen Wiederholungen (2 SHA je Prompt): Die Verify-Batchgroesse wechselt und mit ihr der Rechenweg (Tier-Store bis 2 Tokens, sonst `mul_mat_id`).
+
+Einbau: agollm `config/llama/qwen4-35b-a3b.yaml` setzt alle Knoepfe ausdruecklich (TMAX 2, Reserve 512, Requant samt Cache und Threads, MTP-Aufschub, 25 CUDA-/Graph-Knoepfe, ngram-mod-Args), Routing 32 t/s. Die Tests in `internal/config`, `internal/routing` und `internal/catalog` bestehen. Tool-Batterie mit dem fertigen Rezept auf dem Fork: 24/24 (2 Seeds, 3,4-3,7k Tokens, 172-185 s) und schwer 18/18 (3 Seeds, 3,7-4,4k Tokens, 174-200 s). `lib_dir` zeigt direkt auf `build-main-sm75`, eine Worker-Kopie gibt es nicht. Code im Fork (uncommitted): `src/llama-model-loader.{h,cpp}` (Requant) und `common/speculative.cpp` (MTP-Aufschub und Korrektur).
+
+Messprogramme und Belege: `benchmark-results/qwen4-35b-a3b-20261204/` (`steps-sweep1..15.txt`, `sweep*.out`, `tools/sw.py`, `prof/` mit nsys-Bericht, TLB-/Bandbreitenmessung, `tools/bw/`), KLD-Logs `benchmark-results/qwen4-port/kld-s{5,7,9}-*.log`.
+
 # Ling-3.0-flash: Experten in Q3_K, DSpark-Draft und Layer-voraus-Prefetch vom 2026-11-14
 
 **Ergebnis: Eine Mischdatei mit den gerouteten Experten aus Q3_K_S und allem anderen aus Q4_K_M (52,7 statt 72,5 GiB) laeuft mit 14,3 t/s Decode gegen 7,5-8,4 t/s (A/B/A/B, Page- und SSD-Cache vor jedem Arm geleert), nach einem 5,2k-Prompt mit 12,4 gegen 7,6 t/s, dessen Prefill mit 38,7 gegen 29,1 t/s. Preis: KLD 0,095 gegen Q4_K_M, gleicher Top-Token 91,3 %. Der DSpark-Draft von inclusionAI laeuft (80-90 % Akzeptanz bei 3 Tokens), verliert aber auf beiden Dateien 5-10 %, ebenso der Layer-voraus-Prefetch auf der Mischdatei. Eingebaut: das agollm-Rezept `ling-3-flash` und `start-ling-3-flash.sh` laden die Mischdatei (Entscheidung des Nutzers).**
