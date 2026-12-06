@@ -103,6 +103,25 @@ struct llama_model_loader {
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
+    // LLAMA_TENSOR_REQUANTIZE="regex=type[,regex=type...]": matching device-resident weights are created with
+    // another type than the file has and converted while loading (see requant_rule_for / load_all_data)
+    struct requant_rule {
+        std::string pattern;
+        ggml_type   type;
+    };
+    std::vector<requant_rule> requant_rules;
+    bool requant_rules_parsed = false;
+    std::unordered_map<const ggml_tensor *, ggml_type> requant_src; // tensor -> type in the file
+    size_t requant_bytes_file = 0;
+    size_t requant_bytes_new  = 0;
+    int    requant_n_done     = 0;
+    int    requant_n_cached   = 0;
+    double requant_ms         = 0.0;
+
+    ggml_type requant_rule_for(const ggml_tensor * t_meta, int flags);
+    void      requant_load(ggml_tensor * cur, ggml_type src_type, const uint8_t * src, size_t src_size,
+                           std::vector<uint8_t> & dst);
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
