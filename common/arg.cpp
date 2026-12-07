@@ -912,9 +912,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
-    auto has_cli_arg = [&](std::initializer_list<const char *> names) {
+    // set on the command line or through the option's environment variable, whatever the value
+    auto has_explicit_arg = [&](std::initializer_list<const char *> names) {
         return std::any_of(names.begin(), names.end(), [&](const char * name) {
-            return seen_args.count(name);
+            if (seen_args.count(name)) {
+                return true;
+            }
+            const auto it = arg_to_options.find(name);
+            return it != arg_to_options.end() && it->second.first->has_value_from_env();
         });
     };
 
@@ -944,19 +949,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         };
 
         // Environment overrides intentionally win over CLI parsing.  In their
-        // absence, retain explicit -b/-ub values and apply the cmoe defaults
-        // only to parameters that the user did not set.
+        // absence, retain explicit -b/-ub values (command line or
+        // LLAMA_ARG_BATCH/LLAMA_ARG_UBATCH, even when they equal the stock
+        // defaults) and apply the cmoe defaults only to parameters that the
+        // user did not set.
         const bool batch_from_env  = cmoe_batch_from_env("LLAMA_CMOE_BATCH",  params.n_batch);
         const bool ubatch_from_env = cmoe_batch_from_env("LLAMA_CMOE_UBATCH", params.n_ubatch);
-        const bool batch_from_cli  = has_cli_arg({"-b", "--batch-size"});
-        const bool ubatch_from_cli = has_cli_arg({"-ub", "--ubatch-size"});
-        if (!batch_from_env && !batch_from_cli && params.n_batch == 2048) {
+        const bool batch_explicit  = has_explicit_arg({"-b", "--batch-size"});
+        const bool ubatch_explicit = has_explicit_arg({"-ub", "--ubatch-size"});
+        if (!batch_from_env && !batch_explicit && params.n_batch == 2048) {
             // Preserve programmatic values. If only ubatch was explicitly
             // configured, make the logical batch large enough to contain it.
-            params.n_batch = (ubatch_from_env || ubatch_from_cli) ? std::max(256, params.n_ubatch) : 256;
+            params.n_batch = (ubatch_from_env || ubatch_explicit) ? std::max(256, params.n_ubatch) : 256;
             params.cmoe_restore_default_batch = true;
         }
-        if (!ubatch_from_env && !ubatch_from_cli && params.n_ubatch == 512) {
+        if (!ubatch_from_env && !ubatch_explicit && params.n_ubatch == 512) {
             params.n_ubatch = std::min(256, params.n_batch);
             params.cmoe_restore_default_ubatch = true;
         }

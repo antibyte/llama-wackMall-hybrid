@@ -310,6 +310,31 @@ static void test(void) {
     unsetenv("LLAMA_CMOE_BATCH");
     unsetenv("LLAMA_CMOE_UBATCH");
 
+    // LLAMA_ARG_BATCH/LLAMA_ARG_UBATCH are explicit values too, also when they
+    // equal the stock defaults 2048/512 that cmoe otherwise lowers to 256
+    {
+        argv = {"binary_name", "-m", "blah.gguf"};
+        common_params p;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.n_batch == 256);
+        assert(p.n_ubatch == 256);
+
+        setenv("LLAMA_ARG_BATCH", "2048", true);
+        setenv("LLAMA_ARG_UBATCH", "2048", true);
+        common_params p2;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p2, LLAMA_EXAMPLE_COMMON));
+        assert(p2.n_batch == 2048);
+        assert(p2.n_ubatch == 2048);
+
+        setenv("LLAMA_ARG_UBATCH", "512", true);
+        common_params p3;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p3, LLAMA_EXAMPLE_COMMON));
+        assert(p3.n_batch == 2048);
+        assert(p3.n_ubatch == 512);
+        unsetenv("LLAMA_ARG_BATCH");
+        unsetenv("LLAMA_ARG_UBATCH");
+    }
+
     setenv("LLAMA_ARG_THREADS", "blah", true);
     argv = {"binary_name"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
