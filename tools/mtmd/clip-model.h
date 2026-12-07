@@ -70,6 +70,15 @@ struct clip_hparams {
     int32_t preproc_min_tiles = 0;
     int32_t preproc_max_tiles = 0;
     int32_t preproc_tile_size = 0; // local tile size (deepseek-ocr)
+    // granite-docling-v2 tile budget (HF crop_to_patches / get_tile_budget)
+    int32_t preproc_max_patches = 0;
+    int32_t preproc_dense_max_patches = 0;
+    float   preproc_dense_max_scale  = 0.0f;
+    float   preproc_dense_min_aspect = 0.0f;
+    float   preproc_dense_max_aspect = 0.0f;
+    // granite-docling-v2: the text model's input embedding multiplier, folded into the
+    // base image stream (llama.cpp does not scale raw embeddings of deepstack models)
+    float   f_embedding_scale = 1.0f;
     resize_algo image_resize_algo_rf = RESIZE_ALGO_BICUBIC;
     resize_algo image_resize_algo_ov = RESIZE_ALGO_BILINEAR;
     pad_style image_pad_rf = PAD_CEIL;  // padding style for the refined image (e.g. llava-1.6)
@@ -560,6 +569,7 @@ struct clip_model {
 
     // hunyuanvl perceiver
     ggml_tensor * mm_pre_norm_w  = nullptr;
+    ggml_tensor * mm_pre_norm_b  = nullptr; // granite-docling-v2
     ggml_tensor * mm_img_begin   = nullptr;
     ggml_tensor * mm_img_end     = nullptr;
 

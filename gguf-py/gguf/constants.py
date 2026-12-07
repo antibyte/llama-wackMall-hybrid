@@ -344,6 +344,12 @@ class Keys:
         PREPROC_MIN_TILES     = "clip.vision.preproc_min_tiles"
         PREPROC_MAX_TILES     = "clip.vision.preproc_max_tiles"
         PREPROC_IMAGE_SIZE    = "clip.vision.preproc_image_size"
+        PREPROC_MAX_PATCHES       = "clip.vision.preproc_max_patches"       # granite-docling-v2
+        PREPROC_DENSE_MAX_PATCHES = "clip.vision.preproc_dense_max_patches" # granite-docling-v2
+        PREPROC_DENSE_MAX_SCALE   = "clip.vision.preproc_dense_max_scale"   # granite-docling-v2
+        PREPROC_DENSE_MIN_ASPECT  = "clip.vision.preproc_dense_min_aspect"  # granite-docling-v2
+        PREPROC_DENSE_MAX_ASPECT  = "clip.vision.preproc_dense_max_aspect"  # granite-docling-v2
+        EMBEDDING_SCALE           = "clip.vision.embedding_scale"           # granite-docling-v2
         PATCH_SIZE            = "clip.vision.patch_size"
         EMBEDDING_LENGTH      = "clip.vision.embedding_length"
         FEED_FORWARD_LENGTH   = "clip.vision.feed_forward_length"
@@ -368,7 +374,8 @@ class Keys:
             LAYERNORM_EPS   = "clip.vision.attention.layer_norm_epsilon"
 
         class Projector:
-            SCALE_FACTOR    = "clip.vision.projector.scale_factor"
+            SCALE_FACTOR      = "clip.vision.projector.scale_factor"
+            FINE_SCALE_FACTOR = "clip.vision.projector.fine_scale_factor" # granite-docling-v2 fine route
             QUERY_SIDE      = "clip.vision.projector.query_side"
             WINDOW_SIDE     = "clip.vision.projector.window_side"
             SPATIAL_OFFSETS = "clip.vision.projector.spatial_offsets"
@@ -4947,6 +4954,7 @@ class VisionProjectorType:
     GRANITE_SPEECH = "granite_speech"  # audio
     MIMOVL         = "mimovl"
     GRANITE4_VISION = "granite4_vision"
+    GRANITE_DOCLING_V2 = "granite_docling_v2"
 
 
 # Items here are (block size, type size)

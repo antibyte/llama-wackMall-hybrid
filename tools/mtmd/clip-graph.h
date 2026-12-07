@@ -13,6 +13,9 @@
 
 struct build_vit_opts {
     ggml_tensor * attn_mask = nullptr;
+
+    // hook at the output of each encoder layer (after the FFN residual add)
+    std::function<void(ggml_tensor * cur, int il)> callback_layer_out = nullptr;
 };
 
 struct clip_graph {

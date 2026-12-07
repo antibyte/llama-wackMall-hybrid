@@ -52,6 +52,12 @@
 #define KEY_PREPROC_MIN_TILES       "clip.vision.preproc_min_tiles"
 #define KEY_PREPROC_MAX_TILES       "clip.vision.preproc_max_tiles"
 #define KEY_PREPROC_IMAGE_SIZE      "clip.vision.preproc_image_size"
+#define KEY_PREPROC_MAX_PATCHES       "clip.vision.preproc_max_patches"       // granite-docling-v2
+#define KEY_PREPROC_DENSE_MAX_PATCHES "clip.vision.preproc_dense_max_patches" // granite-docling-v2
+#define KEY_PREPROC_DENSE_MAX_SCALE   "clip.vision.preproc_dense_max_scale"   // granite-docling-v2
+#define KEY_PREPROC_DENSE_MIN_ASPECT  "clip.vision.preproc_dense_min_aspect"  // granite-docling-v2
+#define KEY_PREPROC_DENSE_MAX_ASPECT  "clip.vision.preproc_dense_max_aspect"  // granite-docling-v2
+#define KEY_PROJ_EMBEDDING_SCALE      "clip.vision.embedding_scale"           // granite-docling-v2
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"
@@ -377,6 +383,7 @@ enum projector_type {
     PROJECTOR_TYPE_GRANITE4_VISION,
     PROJECTOR_TYPE_MAGEVL,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_GRANITE_DOCLING_V2,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -434,6 +441,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_MINIMAX_M3,        "minimax_m3"},
     { PROJECTOR_TYPE_GRANITE4_VISION,   "granite4_vision"},
     { PROJECTOR_TYPE_MAGEVL,            "magevl"},
+    { PROJECTOR_TYPE_GRANITE_DOCLING_V2, "granite_docling_v2"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {

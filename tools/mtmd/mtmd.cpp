@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <optional>
 #include <vector>
 
 // for still image data, layout is RGBRGBRGB...
@@ -289,6 +290,9 @@ struct mtmd_context {
     std::vector<llama_token> tok_row_end;       // end of row
     bool tok_row_end_trail = false;
     bool ov_img_first      = false;
+    // granite-docling-v2: the trailing row end of the last row is part of tok_ov_img_start
+    // (the reference prompt's "\n" + "\n<fake_token_around_image>" tokenizes as one "\n\n")
+    bool ov_absorbs_row_end = false;
 
     // string template for slice image delimiters with row/col (idefics3)
     std::string sli_img_start_tmpl;
@@ -509,6 +513,21 @@ struct mtmd_context {
                     tok_row_end        = {lookup_token("\n")};
                     sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_idefics3>(ctx_v);
+                } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // transformers GraniteDoclingProcessor.replace_image_token: every tile as
+                    // "<fake_token_around_image><row_r_col_c>" + tile tokens, "\n" after every row, then only
+                    // when the page is split "\n<fake_token_around_image><global-img>" + thumbnail + "<fake_token_around_image>"
+                    slice_tmpl         = MTMD_SLICE_TMPL_IDEFICS3;
+                    sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
+                    tok_row_end        = {lookup_token("\n")};
+                    tok_row_end_trail  = true;
+                    ov_absorbs_row_end = true;
+                    tok_ov_img_start   = {lookup_token("\n\n"), lookup_token("<fake_token_around_image>"), lookup_token("<global-img>")};
+                    tok_ov_img_end     = {lookup_token("<fake_token_around_image>")};
+                    ov_img_first       = false;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_granite_docling_v2>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_PIXTRAL:
                 {
@@ -1141,6 +1160,7 @@ struct mtmd_tokenizer {
 
                 const int n_col = preproc_out.grid_x;
                 const int n_row = preproc_out.grid_y;
+                const bool has_overview = preproc_out.has_overview();
 
                 // split batch into chunks of single images
                 auto chunks = split_batch_to_chunk(std::move(preproc_out), bitmaps[0]->id);
@@ -1148,14 +1168,18 @@ struct mtmd_tokenizer {
 
                 // NOTE: preproc_out is invalidated after this point, do not use it anymore
 
-                // split_batch_to_chunk must always put the overview image first
-                auto ov_chunk = std::move(chunks.front());
-                chunks.erase(chunks.begin());
+                // split_batch_to_chunk puts the overview image first, if there is one
+                // (granite-docling-v2 has no thumbnail when the page is a single tile)
+                std::optional<mtmd_input_chunk> ov_chunk;
+                if (has_overview) {
+                    ov_chunk = std::move(chunks.front());
+                    chunks.erase(chunks.begin());
+                }
 
                 // add overview image (first)
-                if (ctx->ov_img_first) {
+                if (ov_chunk && ctx->ov_img_first) {
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
 
@@ -1191,7 +1215,8 @@ struct mtmd_tokenizer {
                                 add_text(ctx->tok_sli_img_mid);
                             }
                         }
-                        if ((y != n_row - 1 || ctx->tok_row_end_trail)) {
+                        const bool row_end_in_ov = ctx->ov_absorbs_row_end && ov_chunk && !ctx->ov_img_first;
+                        if (y != n_row - 1 || (ctx->tok_row_end_trail && !row_end_in_ov)) {
                             add_text(ctx->tok_row_end);
                         }
                     }
@@ -1199,9 +1224,9 @@ struct mtmd_tokenizer {
                 }
 
                 // add overview image (last)
-                if (!ctx->ov_img_first) {
+                if (ov_chunk && !ctx->ov_img_first) {
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
             } else {
@@ -1388,12 +1413,13 @@ struct mtmd_tokenizer {
             chunks.emplace_back(std::move(chunk));
         };
 
-        // overview image first
+        // overview image first; a grid may come without one (granite-docling-v2 single tile)
         auto & overview = preproc_out.overview;
-        if (overview.nx() == 0 || overview.ny() == 0) {
+        if (overview.nx() > 0 && overview.ny() > 0) {
+            process_chunk(std::move(preproc_out.overview));
+        } else if (preproc_out.entries.empty()) {
             throw std::runtime_error(string_format("%s: invalid overview image for llava-uhd style preprocessing\n", __func__));
         }
-        process_chunk(std::move(preproc_out.overview));
 
         // then, process slices
         for (auto & entry : preproc_out.entries) {

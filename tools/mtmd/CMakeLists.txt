@@ -36,6 +36,7 @@ add_library(mtmd
             models/glm4v.cpp
             models/granite-speech.cpp
             models/granite4-vision.cpp
+            models/granite-docling-v2.cpp
             models/hunyuanvl.cpp
             models/internvl.cpp
             models/kimivl.cpp

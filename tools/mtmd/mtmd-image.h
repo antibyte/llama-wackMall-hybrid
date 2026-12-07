@@ -162,6 +162,18 @@ struct mtmd_image_preprocessor_idefics3 : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;
 };
 
+// Granite Docling V2: stretch the page onto the image_size tile grid whose aspect ratio is closest to the page
+// (tile budget from HF get_tile_budget), tiles in raster order, plus a thumbnail of the page only when split
+struct mtmd_image_preprocessor_granite_docling_v2 : mtmd_image_preprocessor_llava_uhd {
+    mtmd_image_preprocessor_granite_docling_v2(const clip_ctx * ctx) : mtmd_image_preprocessor_llava_uhd(ctx) {}
+    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;
+
+    // per-page tile budget (HF get_page_max_patches / get_tile_budget)
+    int get_page_max_patches(const clip_image_size & orig) const;
+    // aspect-closest grid (HF get_optimal_tiled_canvas), grid_x = columns, grid_y = rows
+    void get_optimal_tiled_canvas(const clip_image_size & orig, int max_patches, int & grid_x, int & grid_y) const;
+};
+
 struct mtmd_image_preprocessor_internvl : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_internvl(const clip_ctx * ctx) : mtmd_image_preprocessor_llava_uhd(ctx) {}
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;

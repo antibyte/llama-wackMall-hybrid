@@ -232,6 +232,12 @@ struct clip_graph_exaone4_5 : clip_graph {
     ggml_cgraph * build() override;
 };
 
+struct clip_graph_granite_docling_v2 : clip_graph {
+    clip_graph_granite_docling_v2(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+    bool support_batch() const override { return true; }
+};
+
 struct clip_graph_granite4_vision : clip_graph {
     clip_graph_granite4_vision(clip_ctx * ctx, const clip_image_f32 & img)
         : clip_graph(ctx, img),

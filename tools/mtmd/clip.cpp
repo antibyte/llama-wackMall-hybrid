@@ -505,6 +505,10 @@ ggml_tensor * clip_graph::build_vit(
             cb(cur, "layer_out_scaled", il);
         }
 
+        if (opts.callback_layer_out) {
+            opts.callback_layer_out(cur, il);
+        }
+
         inpL = cur;
     }
 
@@ -1039,6 +1043,10 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
         case PROJECTOR_TYPE_GRANITE4_VISION:
             {
                 builder = std::make_unique<clip_graph_granite4_vision>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                builder = std::make_unique<clip_graph_granite_docling_v2>(ctx, img);
             } break;
         default:
             GGML_ABORT("missing cgraph builder");
@@ -1765,6 +1773,31 @@ struct clip_model_loader {
 
                         get_u32(KEY_PROJ_SAMPLE_QUERY_SIDE,  hparams.downsample_query_side);
                         get_u32(KEY_PROJ_SAMPLE_WINDOW_SIDE, hparams.downsample_window_side);
+                        hparams.warmup_image_size = hparams.image_size;
+                    } break;
+                case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                    {
+                        // the HF processor stretches the page onto grid_x*512 x grid_y*512 (no padding) with
+                        // torchvision bicubic + antialias on uint8 images, which follows PIL's bicubic filter
+                        hparams.image_resize_algo    = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_resize_algo_rf = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_resize_algo_ov = RESIZE_ALGO_BICUBIC_PILLOW;
+                        hparams.image_resize_pad     = PAD_NONE;
+                        hparams.image_pad_rf         = PAD_NONE;
+                        hparams.image_pad_ov         = PAD_NONE;
+                        hparams.n_merge = 2; // coarse pixel shuffle
+                        get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                        // crop_to_patches tile budget, defaults of the HF image processor
+                        hparams.preproc_max_patches = 32;
+                        get_u32(KEY_PREPROC_MAX_PATCHES,       hparams.preproc_max_patches,       false);
+                        get_u32(KEY_PREPROC_DENSE_MAX_PATCHES, hparams.preproc_dense_max_patches, false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_SCALE,   hparams.preproc_dense_max_scale,   false);
+                        get_f32(KEY_PREPROC_DENSE_MIN_ASPECT,  hparams.preproc_dense_min_aspect,  false);
+                        get_f32(KEY_PREPROC_DENSE_MAX_ASPECT,  hparams.preproc_dense_max_aspect,  false);
+                        get_f32(KEY_PROJ_EMBEDDING_SCALE,      hparams.f_embedding_scale,         false);
+                        if (hparams.feature_layers.empty()) {
+                            throw std::runtime_error(string_format("%s: granite_docling_v2 needs the deepstack feature layers\n", __func__));
+                        }
                         hparams.warmup_image_size = hparams.image_size;
                     } break;
                 default:
@@ -2867,6 +2900,23 @@ struct clip_model_loader {
                         pl.ln_2_b    = get_tensor(string_format(TN_QF_FFN_NORM, prefix, il, "bias"));
                     }
                 } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // coarse connector: ln_in -> pixel shuffle -> projection -> positions -> ln_mid -> gelu -> fc2 -> ln_out
+                    model.mm_input_norm_w   = get_tensor(TN_MM_INP_NORM);
+                    model.mm_input_norm_b   = get_tensor(TN_MM_INP_NORM_B);
+                    model.mm_input_proj_w   = get_tensor(TN_MM_INP_PROJ);
+                    model.mm_pre_norm_w     = get_tensor(string_format(TN_MM_PRE_NORM,     "weight"));
+                    model.mm_pre_norm_b     = get_tensor(string_format(TN_MM_PRE_NORM,     "bias"));
+                    model.mm_ffn_down_w     = get_tensor(string_format(TN_MM_DOWN,         "weight"));
+                    model.mm_post_fc_norm_w = get_tensor(string_format(TN_MM_POST_FC_NORM, "weight"));
+                    model.mm_post_fc_norm_b = get_tensor(string_format(TN_MM_POST_FC_NORM, "bias"));
+                    for (const int il : hparams.feature_layers) {
+                        if (il < 0 || il >= (int) model.layers.size() || !model.layers[il].has_deepstack()) {
+                            throw std::runtime_error(string_format("%s: granite_docling_v2 is missing the deepstack merger of layer %d\n", __func__, il));
+                        }
+                    }
+                } break;
             case PROJECTOR_TYPE_GRANITE4_VISION:
                 {
                     // image_newline lives at the top-level.
@@ -3654,6 +3704,11 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
                 const int ws = ctx->model.hparams.audio_proj_window_size;
                 const int ds = ctx->model.hparams.audio_proj_downsample_rate;
                 n_patches = ((img->nx() + ws - 1) / ws) * (ws / ds);
+            } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // fixed 512x512 tiles, pixel shuffle by n_merge per side (2B: 32x32 patches -> 256 tokens)
+                n_patches /= params.n_merge * params.n_merge;
             } break;
         case PROJECTOR_TYPE_GRANITE4_VISION:
             {
@@ -4603,6 +4658,32 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
                     set_input_f32("attn_mask", mask);
                 }
             } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // fixed 2D sinusoidal position embedding of the merged token grid of one tile
+                // (HF build_2d_sinusoidal_position_embedding rolled by embed_dim/2: [sin_w | cos_w | sin_h | cos_h])
+                const int sf      = hparams.n_merge;
+                const int n_out   = (int) model.mm_pre_norm_w->ne[0];
+                const int grid    = pos_w / sf;
+                const int pos_dim = n_out / 4;
+                GGML_ASSERT(sf > 1 && grid > 0 && pos_w == pos_h && n_out % 4 == 0);
+
+                std::vector<float> dst((size_t) n_out * grid * grid);
+                const double temperature = 10000.0;
+                for (int p = 0; p < grid * grid; ++p) {
+                    const double gh = (double) (p / grid);
+                    const double gw = (double) (p % grid);
+                    float * d = &dst[(size_t) p * n_out];
+                    for (int i = 0; i < pos_dim; ++i) {
+                        const double omega = 1.0 / std::pow(temperature, (double) i / (double) pos_dim);
+                        d[i]               = (float) std::sin(gw * omega);
+                        d[pos_dim + i]     = (float) std::cos(gw * omega);
+                        d[2 * pos_dim + i] = (float) std::sin(gh * omega);
+                        d[3 * pos_dim + i] = (float) std::cos(gh * omega);
+                    }
+                }
+                set_input_f32("gdv2_pos_embd", dst);
+            } break;
         case PROJECTOR_TYPE_GRANITE4_VISION:
             {
                 // Granite Vision 4.1 uses precomputed permutation index
@@ -4852,6 +4933,9 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.qf_proj_blocks[0].qf_proj_linear_w->ne[1];
         case PROJECTOR_TYPE_GRANITE4_VISION:
             return ctx->model.qf_proj_blocks.size() * ctx->model.hparams.projection_dim;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            // base stream + one deepstack stream per tapped layer
+            return ctx->model.mm_pre_norm_w->ne[0] * (1 + ctx->model.n_deepstack_layers);
         case PROJECTOR_TYPE_GLM4V:
             return ctx->model.mm_ffn_down_w->ne[1];
         default:

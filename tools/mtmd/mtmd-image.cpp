@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
@@ -1124,6 +1125,118 @@ mtmd_image_preproc_out mtmd_image_preprocessor_idefics3::preprocess(const clip_i
     output.append(hparams, sliced.slices, true);
     output.grid_x = instructions.grid_size.width;
     output.grid_y = instructions.grid_size.height;
+    return output;
+}
+
+//
+// mtmd_image_preprocessor_granite_docling_v2 (ported from llama.cpp PR #33607)
+//
+
+int mtmd_image_preprocessor_granite_docling_v2::get_page_max_patches(const clip_image_size & orig) const {
+    const int max_patches = hparams.preproc_max_patches > 0 ? hparams.preproc_max_patches : 1;
+    if (max_patches <= 1) {
+        return 1;
+    }
+    const int   dense_max_patches = hparams.preproc_dense_max_patches;
+    const float dense_max_scale   = hparams.preproc_dense_max_scale;
+    const float dense_min_aspect  = hparams.preproc_dense_min_aspect;
+    const float dense_max_aspect  = hparams.preproc_dense_max_aspect;
+    if (dense_max_patches <= 0 || (dense_max_scale <= 0.0f && dense_min_aspect <= 0.0f)) {
+        return max_patches;
+    }
+    if (orig.width <= 0 || orig.height <= 0) {
+        return max_patches;
+    }
+    const double aspect = (double) orig.width / (double) orig.height;
+    if (dense_min_aspect > 0.0f && !(aspect > dense_min_aspect)) {
+        return max_patches;
+    }
+    if (dense_max_aspect > 0.0f && aspect > dense_max_aspect) {
+        return max_patches;
+    }
+    if (dense_max_scale > 0.0f) {
+        int grid_x = 1;
+        int grid_y = 1;
+        get_optimal_tiled_canvas(orig, max_patches, grid_x, grid_y);
+        if (!((double) grid_x * (double) hparams.image_size / (double) orig.width < dense_max_scale)) {
+            return max_patches;
+        }
+    }
+    return dense_max_patches;
+}
+
+void mtmd_image_preprocessor_granite_docling_v2::get_optimal_tiled_canvas(
+        const clip_image_size & orig, int max_patches, int & grid_x, int & grid_y) const {
+    const int min_patches = 1;
+    const int tile        = hparams.image_size;
+    // the tokenizer has <row_i_col_j> markers up to 16x16
+    const int max_side    = std::min(max_patches, 16);
+
+    // grids ordered by tile count; Python's sorted() is stable, the enumeration is width-major
+    std::vector<clip_image_size> grids;
+    for (int w = 1; w <= max_side; w++) {
+        for (int h = 1; h <= max_side; h++) {
+            if (w * h >= min_patches && w * h <= max_patches) {
+                grids.push_back({w, h});
+            }
+        }
+    }
+    std::stable_sort(grids.begin(), grids.end(), [](const clip_image_size & a, const clip_image_size & b) {
+        return a.width * a.height < b.width * b.height;
+    });
+
+    const double aspect = (double) orig.width / (double) orig.height;
+    const double area   = (double) orig.width * (double) orig.height;
+
+    double best_ratio_diff = std::numeric_limits<double>::infinity();
+    clip_image_size best = {1, 1};
+    for (const auto & g : grids) {
+        const double ratio_diff = std::abs(aspect - (double) g.width / (double) g.height);
+        if (ratio_diff < best_ratio_diff) {
+            best_ratio_diff = ratio_diff;
+            best = g;
+        } else if (ratio_diff == best_ratio_diff) {
+            if (area > 0.5 * (double) tile * (double) tile * (double) g.width * (double) g.height) {
+                best = g;
+            }
+        }
+    }
+    grid_x = best.width;
+    grid_y = best.height;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_granite_docling_v2::preprocess(const clip_image_u8 & img) {
+    const clip_image_size orig = img.get_size();
+    const int tile = hparams.image_size;
+    GGML_ASSERT(tile > 0);
+
+    int grid_x = 1;
+    int grid_y = 1;
+    const int max_patches = get_page_max_patches(orig);
+    if (max_patches > 1) {
+        get_optimal_tiled_canvas(orig, max_patches, grid_x, grid_y);
+    }
+
+    // the page is stretched onto the canvas, so every tile is exactly image_size x image_size
+    slice_instructions inst;
+    inst.overview_size = {tile, tile};
+    inst.refined_size  = {tile * grid_x, tile * grid_y};
+    inst.grid_size     = {grid_x, grid_y};
+    for (int y = 0; y < grid_y; y++) {
+        for (int x = 0; x < grid_x; x++) {
+            inst.slices.push_back({x * tile, y * tile, {tile, tile}});
+        }
+    }
+    auto sliced = slice_image(img, inst);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, sliced.slices, true);
+    // the thumbnail exists only when the page is split
+    if (grid_x * grid_y > 1) {
+        output.append_overview(hparams, sliced.overview, true);
+    }
+    output.grid_x = grid_x;
+    output.grid_y = grid_y;
     return output;
 }
 
