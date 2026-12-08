@@ -1249,6 +1249,42 @@ static void test_json_schema() {
         }
     );
 
+    // Bounds above the grammar parser's repetition cap (seen in real tool sets: Homarr's customCss has
+    // maxLength 16384, URLs 2048) must not make the whole grammar unparseable: the upper bound is dropped.
+    {
+        const std::string long_css = "\"" + std::string(2500, 'a') + "\"";
+        test_schema(
+            "bounds above the repetition cap",
+            // Schema
+            R"""({
+                "type": "object",
+                "properties": {
+                    "customCss": { "type": "string", "maxLength": 16384 },
+                    "url": { "type": "string", "minLength": 3, "maxLength": 2048 },
+                    "tags": { "type": "array", "items": { "type": "string", "maxLength": 8 }, "maxItems": 5000 },
+                    "code": { "type": "string", "pattern": "^[a-z]{0,3000}$" },
+                    "body": { "type": "string", "minLength": 2400 }
+                },
+                "additionalProperties": false
+            })""",
+            // Passing strings
+            {
+                R"""({})""",
+                "{\"customCss\": " + long_css + "}",
+                R"""({"url": "abc", "tags": ["a", "b"], "code": "xyz"})""",
+                "{\"body\": " + long_css + "}",
+            },
+            // Failing strings
+            {
+                R"""({"url": "ab"})""",
+                R"""({"tags": ["123456789"]})""",
+                R"""({"code": "ABC"})""",
+                R"""({"customCss": 1})""",
+                R"""({"body": "short"})""",
+            }
+        );
+    }
+
     // Properties (from: https://json-schema.org/understanding-json-schema/reference/object#properties)
     test_schema(
         "object properties",

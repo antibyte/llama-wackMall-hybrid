@@ -8,7 +8,16 @@ import re
 import sys
 from typing import Any, List, Optional, Set, Tuple, Union
 
+# The grammar parser rejects repetition counts of 2000 and above; bounds at or above
+# the cap are not enforced (larger maximum: unbounded, larger minimum: clamped).
+# Mirrors GRAMMAR_REPETITION_CAP in common/json-schema-to-grammar.cpp.
+GRAMMAR_REPETITION_CAP = 2000
+
 def _build_repetition(item_rule, min_items, max_items, separator_rule=None):
+    if max_items is not None and max_items >= GRAMMAR_REPETITION_CAP:
+        max_items = None
+    if min_items >= GRAMMAR_REPETITION_CAP:
+        min_items = GRAMMAR_REPETITION_CAP - 1
 
     if max_items == 0:
         return ""

@@ -14,7 +14,21 @@
 
 using json = nlohmann::ordered_json;
 
+// The grammar parser expands X{m,n} into n rules and rejects counts of 2000 and
+// above (MAX_REPETITION_THRESHOLD in llama-grammar.cpp). Schemas from real tool
+// sets carry larger bounds (maxLength 16384 for CSS, 2048 for URLs), and one such
+// field used to make the whole combined tool-call grammar unparseable. Bounds at
+// or above the cap are not enforced by the grammar: a larger maximum becomes
+// unbounded, a larger minimum is clamped below the cap.
+static constexpr int GRAMMAR_REPETITION_CAP = 2000;
+
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
+    if (max_items != std::numeric_limits<int>::max() && max_items >= GRAMMAR_REPETITION_CAP) {
+        max_items = std::numeric_limits<int>::max();
+    }
+    if (min_items >= GRAMMAR_REPETITION_CAP) {
+        min_items = GRAMMAR_REPETITION_CAP - 1;
+    }
     auto has_max = max_items != std::numeric_limits<int>::max();
 
     if (max_items == 0) {
