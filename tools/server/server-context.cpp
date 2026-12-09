@@ -765,6 +765,7 @@ struct server_slot {
             common_speculative_perf perf;
             const bool have_perf =
                 common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, perf) ||
+                common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, perf) ||
                 common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, perf) ||
                 common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_NONE, perf);
             if (have_perf) {
@@ -902,6 +903,7 @@ struct server_slot {
 
             common_speculative_perf perf;
             if (spec && (common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, perf) ||
+                         common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, perf) ||
                          common_speculative_get_perf(spec, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, perf))) {
                 const double draft_ms  = perf.t_draft_us / 1000.0;
                 const double inject_ms = perf.t_process_us / 1000.0;

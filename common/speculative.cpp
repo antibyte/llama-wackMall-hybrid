@@ -40,6 +40,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-mtp",     COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
+    {"draft-dflash2", COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -936,6 +937,15 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// DFlash2 drafts carry a selector lattice, top-k candidates per block position (0 = not a DFlash2 draft)
+static int32_t common_speculative_dflash2_top_k(const llama_model * model) {
+    char buf[32] = {};
+    if (model == nullptr || llama_model_meta_val_str(model, "dflash.selector_top_k", buf, sizeof(buf)) < 0) {
+        return 0;
+    }
+    return std::atoi(buf);
+}
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -974,6 +984,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     const bool is_dspark;
     bool sample_from_anchor = true;
 
+    // DFlash2: the draft graph returns a selector lattice instead of logits, walked in draft()
+    const bool is_dflash2;
+    int32_t    selector_top_k = 0;
+
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
@@ -989,6 +1003,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         : common_speculative_impl(type, n_seq)
         , params(params.draft)
         , is_dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
+        , is_dflash2(type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
@@ -1036,6 +1051,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             throw std::runtime_error("DFlash model has no mask token");
         }
 
+        selector_top_k = common_speculative_dflash2_top_k(model_dft);
+        if (is_dflash2 && selector_top_k <= 0) {
+            throw std::runtime_error("draft-dflash2 requires a DFlash2 draft model (no selector metadata)");
+        }
+        if (!is_dflash2 && selector_top_k > 0) {
+            throw std::runtime_error("a DFlash2 draft model requires draft-dflash or draft-dflash2, not " +
+                    common_speculative_type_to_str(type));
+        }
+
         n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
 
         // DDTree env config (matches Lucebox flags where possible)
@@ -1057,6 +1081,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (const char * v = std::getenv("LLAMA_DFLASH_DDTREE_FULL_CHAIN")) {
                 ddtree_full_chain = !(v[0] == '0');
             }
+            if (ddtree_mode && is_dflash2) {
+                LOG_WRN("%s: DDTree reads the draft logits, a DFlash2 draft drafts from its selector lattice - DDTree disabled\n", __func__);
+                ddtree_mode = false;
+            }
         }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
@@ -1065,6 +1093,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 (int) this->params.backend_sampling);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n",
                 __func__, block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
+        if (is_dflash2) {
+            LOG_INF("%s: - dflash2 selector top_k=%d\n", __func__, selector_top_k);
+        }
         if (ddtree_mode) {
             LOG_INF("%s: - ddtree=ON K=%d budget=%d temp=%.2f chain_seed=%d full_chain=%d\n",
                     __func__, ddtree_k, ddtree_budget, ddtree_temp,
@@ -1096,9 +1127,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // Offload classic-chain top-k reduction to the backend. DDTree needs
-        // full-vocabulary logits to retain probability mass across depths.
+        // full-vocabulary logits to retain probability mass across depths,
+        // DFlash2 reads its lattice and never samples the logits.
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling && !ddtree_mode) {
+        if (this->params.backend_sampling && !ddtree_mode && !is_dflash2) {
             const int backend_k = 10;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -1353,6 +1385,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int32_t n_draft_cap = n_active > 0 ?
                 std::max(0, (int32_t) std::min(llama_n_batch(ctx_dft), llama_n_ubatch(ctx_dft)) / n_active - n_block_extra) : 0;
 
+        // the DFlash2 selector splits the batch into blocks of one size
+        int32_t n_draft_dflash2 = std::min(params.n_max, n_draft_cap);
+        if (is_dflash2) {
+            for (const auto & dp : dparams) {
+                if (dp.drafting && dp.n_max > 0) {
+                    n_draft_dflash2 = std::min(n_draft_dflash2, dp.n_max);
+                }
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1378,6 +1420,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 n_draft = std::min(n_draft, dp.n_max);
             }
             n_draft = std::min(n_draft, n_draft_cap);
+            if (is_dflash2) {
+                n_draft = n_draft_dflash2;
+            }
             if (n_draft <= 0 || n_draft < params.n_min) {
                 continue;
             }
@@ -1452,6 +1497,50 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const llama_token id = cur_p->data[0].id;
 
                     common_sampler_accept(smpl, id, true);
+
+                    result.push_back(id);
+                }
+
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                }
+
+                ddtree_last[(size_t) seq_id] = {};
+            } else if (is_dflash2) {
+                // walk the selector lattice: a row holds the top-k candidate ids of its position and their
+                // scores given each candidate of the previous position (any row for the anchor)
+                const int32_t K = selector_top_k;
+                int32_t pred = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = llama_get_embeddings_nextn_ith(ctx_dft, beg + i);
+                    if (t_after_first_sample < 0) {
+                        t_after_first_sample = ggml_time_us();
+                    }
+                    if (row == nullptr) {
+                        break;
+                    }
+
+                    const float * scores = row + K + (size_t) pred * K;
+                    pred = (int32_t) std::distance(scores, std::max_element(scores, scores + K));
+
+                    // softmax of the scores at the argmax
+                    float p = 1.0f;
+                    if (params.p_min > 0.0f) {
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < K; ++k) {
+                            sum += std::exp(scores[k] - scores[pred]);
+                        }
+                        p = 1.0f / sum;
+                    }
+
+                    const llama_token id = (llama_token) row[pred];
+
+                    LOG_DBG(" - seq_id %d, dflash2 pos %3d: %6d (%8.3f) '%s'\n",
+                            seq_id, i - 1, id, p, common_token_to_piece(ctx_dft, id).c_str());
+
+                    if (!common_spec_dflash_keep_draft_token((int32_t) result.size(), params.n_min, p, params.p_min)) {
+                        break;
+                    }
 
                     result.push_back(id);
                 }
@@ -2763,6 +2852,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -2792,6 +2882,8 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     if (arch == "dflash") {
         const auto type = gguf_find_tensor(gguf_ctx.get(), "markov_w1.weight") >= 0
                         ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
+                        : gguf_find_tensor(gguf_ctx.get(), "selector_hidden.weight") >= 0
+                        ? COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2
                         : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
         SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n",
                 common_speculative_type_to_str(type).c_str());
@@ -2862,6 +2954,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -3085,6 +3178,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_draft_mtp    = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    && params.draft.ctx_dft != nullptr;
         bool has_draft_dflash = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) && params.draft.ctx_dft != nullptr;
         bool has_draft_dspark = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) && params.draft.ctx_dft != nullptr;
+        bool has_draft_dflash2 = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) && params.draft.ctx_dft != nullptr;
+
+        // draft-dflash runs a DFlash2 draft as DFlash2
+        if (has_draft_dflash && common_speculative_dflash2_top_k(llama_get_model(params.draft.ctx_dft)) > 0) {
+            has_draft_dflash  = false;
+            has_draft_dflash2 = true;
+        }
 
         bool has_ngram_cache   = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE));
         bool has_ngram_simple  = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE));
@@ -3093,7 +3193,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 11);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3129,6 +3229,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
         }
+        if (has_draft_dflash2) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, params));
+        }
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3156,6 +3259,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
                         config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
+                        config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

@@ -234,6 +234,14 @@ struct llama_hparams {
     // e.g. the eagle3 encoder fuses target_layers * target_hidden features
     uint32_t n_embd_inp_enc_impl = 0;
 
+    // DFlash2 draft: block-position convolutions and the low-rank selector (0 = plain DFlash)
+    uint32_t dflash_block_size       = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_conv_group_size  = 0;
+    uint32_t dflash_selector_rank    = 0;
+    uint32_t dflash_selector_top_k   = 0;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 

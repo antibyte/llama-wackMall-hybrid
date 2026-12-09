@@ -175,6 +175,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // Multi-token prediction
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // DSpark (DFlash + Markov/confidence)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, // DFlash2 (DFlash + block convolutions and a selector lattice)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -184,7 +185,8 @@ enum common_speculative_type {
 };
 
 inline bool common_speculative_type_is_dflash_family(common_speculative_type t) {
-    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
 }
 
 // Grammar type enumeration
