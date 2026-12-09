@@ -671,6 +671,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
+            // q8_0 GQA decode and small verify batches with GGML_CUDA_FA_VEC_GQA_QUANT: the vector kernel reads K/V
+            // once per group of Q heads and queries, the tile kernel would convert all of K/V to F16 first
+            if (ggml_cuda_fattn_vec_gqa_quant_layout(dst, ggml_cuda_info().devices[device].nsm).heads > 0) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
             const int min_kv = ggml_cuda_fa_quant_tile_min_kv();
             const bool gqa_tile = gqa_opt_applies && min_kv > 0 && K->ne[1] >= min_kv;
             if (Q->ne[1] <= 2 && !gqa_tile) {

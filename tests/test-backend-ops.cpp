@@ -10519,6 +10519,42 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_head_mask(128, 8, 3, 1024, false));
     test_cases.emplace_back(new test_flash_attn_ext_head_mask( 64, 4, 3, 1536, true));
+    // one query with q8_0 K/V and GQA 2-12, for GGML_CUDA_FA_VEC_GQA_QUANT (Q heads of one K/V head in one block)
+    for (int64_t hs : {64, 128, 256}) {
+        for (int64_t gqa : {2, 3, 4, 6, 8, 12}) {
+            for (int64_t kv : {512, 4096}) {
+                for (bool sinks : {false, true}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {gqa, 1}, kv, 1, true, sinks, 0.0f, 0.0f,
+                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, 16384, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 3}, 1024, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, 1024, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 1024, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // 2-8 queries (speculative verify) with q8_0 K/V and GQA: blocks of queries x Q heads of one K/V head
+    for (int64_t hs : {64, 128, 256}) {
+        for (int64_t nb : {2, 3, 4, 5, 8}) {
+            for (int64_t gqa : {2, 4, 6, 8}) {
+                for (int64_t kv : {512, 4096, 16384}) {
+                    if (kv == 16384 && hs != 128) {
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {gqa, 1}, kv, nb, true, false, 0.0f, 0.0f,
+                        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                }
+            }
+        }
+    }
+    for (int64_t nb : {3, 7}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, nb, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {12, 1}, 1024, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 2}, 1024, nb, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, 1024, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {2, 1}, 1024, nb, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (int64_t nb : {1, 7, 65}) {
         for (int64_t n_stream : {1, 2}) {
@@ -10942,6 +10978,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int kv : { 1024, 7680, 16384 }) {
         for (int nb : { 1, 2, 4, 9, 32 }) {
             test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+    // decode and 2-8 query verify batches with q8_0 K/V and GQA, see GGML_CUDA_FA_VEC_GQA_QUANT
+    for (int kv : { 8192, 16384 }) {
+        for (int nb : { 1, 2, 3, 4, 5, 8 }) {
+            for (int nr : { 2, 4, 6, 8 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {nr, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
+    // short KV, where the tile kernel converts little K/V to F16
+    for (int kv : { 256, 1024, 4096 }) {
+        for (int nb : { 2, 3, 5, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
     // backend sampling over a 157k vocabulary

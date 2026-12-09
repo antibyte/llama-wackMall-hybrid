@@ -350,6 +350,31 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+// q8_0 K with fewer than QI8_0 threads per row: each thread takes QI8_0/nthreads consecutive ints of every block,
+// so Q_q8 holds them block by block and Q_ds has the scale of block ib at index ib*QI8_0/nthreads
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0_blocked(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+    static_assert(QI8_0 % nthreads == 0, "bad nthreads");
+    constexpr int vdr = QI8_0/nthreads;
+
+    const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
+    const float2     * Q_ds   = (const float2     *) Q_ds_v;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int ib = 0; ib < D/QK8_0; ++ib) {
+        int v[vdr];
+        ggml_cuda_memcpy_1<sizeof(v), 2>(v, K_q8_0[ib].qs + 4*vdr*(threadIdx.x % nthreads));
+
+        sum += vec_dot_q8_0_q8_1_impl<float, vdr>(v, &Q_q8[ib*vdr], K_q8_0[ib].d, Q_ds[ib*vdr].x);
+    }
+
+    return sum;
+}
+
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_k(
         const char * __restrict__ K_c,
@@ -748,7 +773,7 @@ static __device__ __forceinline__ void dequantize_V_turbo4_k(
     }
 }
 
-template <ggml_type type_K, int D, int nthreads>
+template <ggml_type type_K, int D, int nthreads, bool q8_0_blocked = false>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
         return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
@@ -761,7 +786,11 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     } else if constexpr (type_K == GGML_TYPE_Q5_1) {
         return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q8_0) {
-        return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
+        if constexpr (q8_0_blocked) {
+            return vec_dot_fattn_vec_KQ_q8_0_blocked<D, nthreads>;
+        } else {
+            return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
+        }
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_TURBO4_K) {
