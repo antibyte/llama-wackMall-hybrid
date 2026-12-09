@@ -735,6 +735,7 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
+    cparams.kv_quantized = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -3680,10 +3681,17 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         // a looped core (bailingmoe3 LingLoop) runs its layers once per pass on the same tensors
         res *= std::max<uint32_t>(1u, model.hparams.loop_n_pass);
     } else {
-        res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
+        res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
         for (const auto & lora : model.loras) {
             res += lora->get_n_nodes();
         }
+    }
+
+    // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+    // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimates above do not cover for
+    // models with few tensors per layer (as upstream)
+    if (cparams.kv_quantized) {
+        res += 16u*model.hparams.n_layer_all;
     }
 
     uint32_t n_sampling_nodes = 0;

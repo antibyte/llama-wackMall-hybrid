@@ -819,6 +819,10 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // graph node budget per model tensor for the default estimate in llama_context::graph_max_nodes;
+    // models whose graph reuses its tensors (looped layers) need more (as upstream)
+    virtual uint32_t graph_nodes_per_tensor() const { return 8; }
+
 protected:
     llama_model_params params;
 

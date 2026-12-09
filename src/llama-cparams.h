@@ -63,6 +63,7 @@ struct llama_cparams {
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;
+    bool kv_quantized = false; // K or V cache type is quantized (graph node budget for the KV rotations)
     bool pipeline_parallel;
 
     // KVFlash: full-attention KV resident pool size in tokens (0 = off).
