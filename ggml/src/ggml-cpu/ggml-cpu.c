@@ -3628,6 +3628,22 @@ static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
 static void clear_numa_thread_affinity(void) {}
 #endif
 
+// GGML_CPU_GET_ROWS_MT_MIB=N (default 0 = off): get_rows from a source of at least N MiB runs on all threads.
+// A lookup table larger than the page cache keeps (Qwen4's 10.7 GiB hashed PLE table: every token reads its
+// own random rows) misses pages; a single thread faults them in one 4 KiB read at a time (Qwen4 prefill:
+// ~16k faults, ~2 s per 2048-token ubatch). Threads fault their rows in parallel.
+static size_t ggml_cpu_get_rows_mt_bytes(void) {
+    static atomic_llong value = -1;
+    long long v = atomic_load_explicit(&value, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_GET_ROWS_MT_MIB");
+        v = env != NULL ? atoll(env) : 0;
+        v = v > 0 ? v << 20 : 0;
+        atomic_store_explicit(&value, v, memory_order_relaxed);
+    }
+    return (size_t) v;
+}
+
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     int n_tasks = 0;
 
@@ -3753,6 +3769,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 // decreases performance with GPU offloading
                 //n_tasks = n_threads;
                 n_tasks = 1;
+                if (node->op == GGML_OP_GET_ROWS && ggml_cpu_get_rows_mt_bytes() > 0 &&
+                        ggml_nbytes(node->src[0]) >= ggml_cpu_get_rows_mt_bytes()) {
+                    n_tasks = n_threads;
+                }
             } break;
         case GGML_OP_SCALE:
         case GGML_OP_SET:

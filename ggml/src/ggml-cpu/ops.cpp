@@ -10,6 +10,11 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <cstdlib>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <cfloat>
 #include <cmath>
 #include <vector>
@@ -5024,11 +5029,57 @@ static void ggml_compute_forward_get_rows_f32(
     }
 }
 
+// GGML_CPU_GET_ROWS_WILLNEED_MIB=N (default 0 = off, Linux): get_rows from a source of at least N MiB first asks
+// the kernel for the pages of the thread's rows (MADV_WILLNEED per row), then reads them: the reads of all rows
+// are in flight at once instead of one page fault after the other (random rows of a table the page cache does
+// not keep, e.g. Qwen4's hashed PLE table; the mapping of such tables is MADV_RANDOM, so a fault reads 4 KiB).
+static void ggml_get_rows_willneed(const ggml_compute_params * params, const ggml_tensor * dst) {
+#if defined(__linux__)
+    static const size_t min_bytes = [] {
+        const char * env = getenv("GGML_CPU_GET_ROWS_WILLNEED_MIB");
+        const long long v = env ? atoll(env) : 0;
+        return v > 0 ? (size_t) v << 20 : (size_t) 0;
+    }();
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (min_bytes == 0 || ggml_nbytes(src0) < min_bytes || src1->type != GGML_TYPE_I32) {
+        return;
+    }
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+
+    const int64_t nr  = ggml_nelements(src1);
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = std::min(ir0 + dr, nr);
+    const size_t  row = ggml_row_size(src0->type, src0->ne[0]);
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i/(ne11*ne10);
+        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+        const int64_t i01 = *(const int32_t *) ((const char *) src1->data + i10*src1->nb[0] + i11*src1->nb[1] + i12*src1->nb[2]);
+        if (i01 < 0 || i01 >= src0->ne[1]) {
+            continue;
+        }
+        const uintptr_t beg = (uintptr_t) src0->data + i01*src0->nb[1] + i11*src0->nb[2] + i12*src0->nb[3];
+        const uintptr_t pbeg = beg & ~(page - 1);
+        madvise((void *) pbeg, beg + row - pbeg, MADV_WILLNEED);
+    }
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+#endif
+}
+
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+
+    ggml_get_rows_willneed(params, dst);
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
