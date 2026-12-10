@@ -528,8 +528,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 32, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
-    } else if (n_embd == 128 && (n_head == 4 || n_head == 8 || n_head == 16)) {
-        // few-head indexers (qwen4exp QSA: 4 heads): vector kernel only
+    } else if (n_embd == 128 && (n_head == 4 || n_head == 8 || n_head == 12 || n_head == 16)) {
+        // few-head indexers (qwen4exp QSA: 4 heads, Kolibri-1.1: 12): vector kernel only
         constexpr int K_VECS_PER_WARP = 8;
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
@@ -549,6 +549,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_VEC_TYPES(4)
         } else if (n_head == 8) {
             LIGHTNING_INDEXER_VEC_TYPES(8)
+        } else if (n_head == 12) {
+            LIGHTNING_INDEXER_VEC_TYPES(12)
         } else {
             LIGHTNING_INDEXER_VEC_TYPES(16)
         }
@@ -581,7 +583,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         return false;
     }
 
-    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 8 && neq1 != 4) {
+    if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 12 && neq1 != 8 && neq1 != 4) {
         return false;
     }
     // the few-head (vector kernel only) instances cover these K types

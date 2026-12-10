@@ -628,6 +628,7 @@ extern "C" {
 
         GGML_OP_TOP_K_MASK,
         GGML_OP_GET_ROWS_MEAN,
+        GGML_OP_ROUND_NVFP4,
 
         GGML_OP_COUNT,
     };
@@ -2889,6 +2890,17 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // round every group of 16 consecutive values of a row to NVFP4 and back to f32:
+    //   scale = e4m3(max(amax/6, 2^-9)), value = scale*e2m1(x/scale)
+    // both conversions round to nearest even and saturate, like the CUDA __nv_cvt_* intrinsics
+    //
+    // a:   [ne0, ne1, ne2, ne3] f32, ne0 % 16 == 0, contiguous rows
+    // res: [ne0, ne1, ne2, ne3] f32
+    //
+    GGML_API struct ggml_tensor * ggml_round_nvfp4(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
 
     // mean of groups of gathered rows (pooled keys): res[:, j] = 1/n_group * sum_k a[:, b[j*n_group + k]]
     //

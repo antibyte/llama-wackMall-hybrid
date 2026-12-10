@@ -1641,6 +1641,12 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
+    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    return v_cells[seq_to_stream[seq_id]];
+}
+
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
 }
@@ -4522,6 +4528,10 @@ void llama_kv_cache_context::get_seq_cells(llama_seq_id seq_id, std::vector<std:
 const llama_kv_cache::slot_info & llama_kv_cache_context::get_slot_info() const {
     GGML_ASSERT(i_cur < sinfos.size());
     return sinfos[i_cur];
+}
+
+const llama_kv_cells & llama_kv_cache_context::get_cells(llama_seq_id seq_id) const {
+    return kv->get_cells(seq_id);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

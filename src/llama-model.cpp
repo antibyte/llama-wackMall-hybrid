@@ -1488,6 +1488,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.rope_pattern.begin(),  hparams.rope_pattern.end(), 1);
     std::fill(hparams.is_recr_impl.begin(),  hparams.is_recr_impl.end(),  llm_arch_is_recurrent(ml.get_arch()) ? 1 : 0);
     std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 0);
+    for (uint32_t il = 0; il < LLAMA_MAX_LAYERS; ++il) {
+        hparams.kv_source_impl[il] = il;
+    }
 
     std::fill(hparams.xielu_alpha_n.begin(), hparams.xielu_alpha_n.end(), 0.0f);
     std::fill(hparams.xielu_alpha_p.begin(), hparams.xielu_alpha_p.end(), 0.0f);
@@ -2849,6 +2852,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             const auto & dory = static_cast<const llama_model_dory &>(*this);
                             return hparams.n_head_kv(il) > 0 && dory.cache_layer[il] == il;
                         };
+                    }
+
+                    if (arch == LLM_ARCH_KOLIBRI1) {
+                        // Kolibri-1.1: full-attention layers may read the K/V of an earlier layer
+                        reuse = [&](uint32_t il) -> int32_t {
+                            return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+                        };
+
+                        // the sparse attention inputs hold the cells of a single stream
+                        if (hparams.indexer_top_k > 0 && !cparams.kv_unified && cparams.n_seq_max > 1) {
+                            throw std::runtime_error("Kolibri-1.1 sparse attention with several sequences requires a unified KV cache (--kv-unified)");
+                        }
                     }
 
                     if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {

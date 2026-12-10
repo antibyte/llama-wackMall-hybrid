@@ -1124,9 +1124,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "TOP_K_MASK",
     "GET_ROWS_MEAN",
+    "ROUND_NVFP4",
 };
 
-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1247,9 +1248,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "get_rows_mean(x, idx)",
+    "round_nvfp4(x)",
 };
 
-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
 static const char * GGML_UNARY_OP_NAME[GGML_UNARY_OP_COUNT] = {
@@ -6956,6 +6958,23 @@ struct ggml_tensor * ggml_get_rows_mean_rms_norm(
         struct ggml_tensor  * w,
         float                 eps) {
     return ggml_get_rows_mean_impl(ctx, a, b, n_group, w, eps, true);
+}
+
+// ggml_round_nvfp4
+
+struct ggml_tensor * ggml_round_nvfp4(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->nb[0] == ggml_type_size(a->type));
+    GGML_ASSERT(a->ne[0] % 16 == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    result->op     = GGML_OP_ROUND_NVFP4;
+    result->src[0] = a;
+
+    return result;
 }
 
 // ggml_top_k_mask

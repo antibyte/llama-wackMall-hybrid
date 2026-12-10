@@ -51,6 +51,7 @@
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/mhc.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/round-nvfp4.cuh"
 #include "ggml-cuda/attn-res.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -3713,6 +3714,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
+            break;
+        case GGML_OP_ROUND_NVFP4:
+            ggml_cuda_op_round_nvfp4(ctx, dst);
             break;
         case GGML_OP_TOP_K:
             ggml_cuda_op_top_k(ctx, dst);
@@ -8215,6 +8219,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->ne[3] == 1;
         case GGML_OP_TOP_K_MASK:
             return op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_ROUND_NVFP4:
+            return true;
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
             if (op->src[0]->ne[1] % 128 != 0) {

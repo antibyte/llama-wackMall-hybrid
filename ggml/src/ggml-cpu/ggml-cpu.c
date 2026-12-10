@@ -3419,6 +3419,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_ROUND_NVFP4:
+            {
+                ggml_compute_forward_round_nvfp4(params, tensor);
+            } break;
         case GGML_OP_GET_ROWS_MEAN:
             {
                 ggml_compute_forward_get_rows_mean(params, tensor);
@@ -3837,6 +3841,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LIGHTNING_INDEXER:
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_GET_ROWS_MEAN:
+        case GGML_OP_ROUND_NVFP4:
             {
                 n_tasks = n_threads;
             } break;
