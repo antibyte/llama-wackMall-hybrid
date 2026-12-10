@@ -12,6 +12,7 @@
 // The MTP block is a QSA layer too: it pools the keys of the draft cache (LLAMA_QWEN4_MTP_QSA).
 
 #include "models.h"
+#include "llama-impl.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
@@ -79,6 +80,18 @@ static bool qwen4exp_mtp_qsa() {
         return !(v && v[0] == '0');
     }();
     return on;
+}
+
+// LLAMA_MTP_CATCHUP_KV_ONLY (also read by common/speculative.cpp): 0 (default) runs the whole MTP block for every row.
+// 1: the MTP catch-up decodes request no outputs, and a decode without outputs only writes the MTP layer's K/V and
+// indexer keys, the only state later draft steps read (no attention, FFN or head). 2: in addition, a draft decode
+// that carries catch-up rows runs the FFN and the head only for its output rows
+static int qwen4exp_mtp_catchup_kv_only() {
+    static const int mode = [] {
+        const char * v = std::getenv("LLAMA_MTP_CATCHUP_KV_ONLY");
+        return v && v[0] != '\0' ? std::atoi(v) : 0;
+    }();
+    return mode;
 }
 
 // LLAMA_QWEN4_SKIP_KQ_MASK: 1 (default) leaves the causal [n_kv, n_tokens] mask unallocated and unfilled when every
@@ -682,16 +695,22 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     res->add_input(std::move(inp));
 
+    // LLAMA_MTP_CATCHUP_KV_ONLY: a decode without outputs (the catch-up) leaves only K/V and indexer keys behind.
+    // Its graph must not hold an unused out_ids input: set_input would find it unallocated.
+    const int  kv_only_mode = qwen4exp_mtp_catchup_kv_only();
+    const bool kv_only      = kv_only_mode > 0 && n_outputs == 0;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
     // the MTP block is a QSA layer with its own indexer; its raw indexer keys live in the draft cache's k_idx rows.
     // QSA replaces the causal mask, which then stays unallocated and unfilled.
+    const bool use_qsa = hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0 && qwen4exp_mtp_qsa() &&
+            layer.index_k_proj && layer.index_q_proj;
     llm_graph_input_qwen4exp_qsa * qsa = nullptr;
-    if (hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0 && qwen4exp_mtp_qsa() &&
-            layer.index_k_proj && layer.index_q_proj) {
+    if (use_qsa && !kv_only) {
         qsa = build_inp_qsa(inp_attn->mctx, !inp_attn->self_k_rot && !inp_attn->self_v_rot, il, false);
     }
 
@@ -711,7 +730,29 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up,
                                    layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+
+    if (kv_only) {
+        build_layer_kv(inp_attn, attn_mix.cur, inp_pos, sections, il, use_qsa);
+        return;
+    }
+
     ggml_tensor * cur = build_layer_attn(inp_attn, attn_mix.cur, inp_pos, sections, il, qsa);
+
+    // LLAMA_MTP_CATCHUP_KV_ONLY >= 2: everything below is per token, so drop the rows that produce no output.
+    // Not in the worst-case reserve graph (n_ubatch rows): with it there, the Qwen4 target's first 2048-row prefill
+    // could no longer allocate its compute buffer on a 6 GB card
+    bool rows_out = false;
+    if (kv_only_mode >= 2 && inp_out_ids && n_outputs < n_tokens && n_tokens < (int64_t) cparams.n_ubatch &&
+            cparams.embeddings_nextn_masked) {
+        cur             = ggml_get_rows(ctx0, cur, inp_out_ids);
+        attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
+
+        res_hc = ggml_reshape_2d(ctx0, res_hc, hc_dim, res_hc->ne[2]);
+        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        rows_out = true;
+    }
+
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up,
@@ -720,8 +761,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
     // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, hc_dim, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, hc_dim, res_hc->ne[2]);
+    ggml_tensor * flat_out = inp_out_ids && !rows_out ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
@@ -885,6 +926,57 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_output", il);
 
     return cur;
+}
+
+// the same K/V (and raw indexer keys) as build_layer_attn writes, from the same ops in the same order
+void llama_model_qwen4exp::graph::build_layer_kv(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int *                     sections,
+        int                       il,
+        bool                      idx_keys) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    const auto & layer    = model.layers[il];
+    const auto * mctx_cur = inp->mctx;
+
+    if (idx_keys) {
+        ggml_tensor * k_raw = build_lora_mm(layer.index_k_proj, cur);
+        cb(k_raw, "indexer_k_raw", il);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k_idx(ctx0,
+                ggml_reshape_3d(ctx0, k_raw, hparams.indexer_head_size, 1, n_tokens), inp->get_k_idxs(), il));
+    }
+
+    ggml_tensor * Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
+    ggml_tensor * Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Kcur, "Kcur_normed", il);
+
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,
+            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    if (inp->self_k_rot) {
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot);
+    }
+    if (inp->self_v_rot) {
+        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot);
+    }
+
+    // expand K last so its rope can fuse into the cache write
+    ggml_build_forward_expand(gf, Vcur);
+    ggml_build_forward_expand(gf, Kcur);
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(

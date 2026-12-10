@@ -1725,6 +1725,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // per step instead of a catch-up graph plus a draft graph. Single-head, non-shared mode only.
     bool    defer_process = false;
     int32_t defer_max     = 16;      // LLAMA_MTP_DEFER_MAX
+
+    // LLAMA_MTP_CATCHUP_KV_ONLY: 0 (default) catch-up decodes output their last row, which nothing reads.
+    // >= 1: they request no outputs; graphs that support it (qwen4exp, qwen35moe) then only write the MTP
+    // layer's K/V, the only state later draft steps read. 2 is read by those graphs (output rows only in the
+    // FFN and head of a draft decode with catch-up rows).
+    int32_t catchup_kv_only = 0;
+
+    // LLAMA_MTP_KV_HASH=1 (debug, default 0): logs a hash of each sequence's draft cache after the catch-up of a
+    // full-size batch, to compare the MTP K/V of two runs (e.g. LLAMA_MTP_CATCHUP_KV_ONLY on and off)
+    bool kv_hash = false;
     struct deferred_row {
         llama_token token;
         llama_pos   pos;
@@ -1816,6 +1826,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (const char * v = std::getenv("LLAMA_MTP_DEFER_MAX"); v && v[0] != '\0') {
             defer_max = std::max(1, std::atoi(v));
         }
+        if (const char * v = std::getenv("LLAMA_MTP_CATCHUP_KV_ONLY"); v && v[0] != '\0') {
+            catchup_kv_only = std::max(0, std::atoi(v));
+        }
+        if (const char * v = std::getenv("LLAMA_MTP_KV_HASH"); v && v[0] != '\0') {
+            kv_hash = std::atoi(v) != 0;
+        }
         if (defer_process && (is_mem_shared || chain_heads)) {
             defer_process = false; // shared KV skips the catch-up; chained heads decode per head
         }
@@ -1826,6 +1842,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         defer_last_n.assign(n_seq, 0);
         if (defer_process) {
             SPC_INF("MTP catch-up deferred into the draft decode (batches up to %d tokens)\n", defer_max);
+        }
+        if (catchup_kv_only > 0) {
+            SPC_INF("MTP catch-up decodes request no outputs (LLAMA_MTP_CATCHUP_KV_ONLY=%d, chunk %d)\n",
+                    catchup_kv_only, process_chunk_max);
         }
 
         i_last.assign(n_seq, -1);
@@ -1907,7 +1927,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         bool ok = true;
         if (batch.n_tokens > 0) {
-            batch.logits[batch.n_tokens - 1] = true;
+            batch.logits[batch.n_tokens - 1] = catchup_kv_only == 0;
             const int32_t rc = llama_decode(params.ctx_dft, batch);
             if (rc != 0) {
                 SPC_ERR("deferred MTP catch-up decode failed rc=%d\n", (int) rc);
@@ -2011,7 +2031,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!is_mem_shared) {
             // The draft batch is the decode-sized context. Prefill ubatches are larger.
             // Each chunk is one MTP decode with logits for its last row, so small
-            // chunks re-read the MTP weights and the LM head often during prefill.
+            // chunks re-read the MTP weights and the LM head often during prefill
+            // (LLAMA_MTP_CATCHUP_KV_ONLY: no logits, only the MTP K/V is written).
             int32_t n_chunk_max = std::min(
                     (int32_t) llama_n_batch(ctx_dft),
                     (int32_t) llama_n_ubatch(ctx_dft));
@@ -2065,7 +2086,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_batch_clear(batch);
                 for (int32_t j = 0; j < n; ++j) {
                     const int k = begin + j;
-                    common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, j == n - 1);
+                    common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, j == n - 1 && catchup_kv_only == 0);
                 }
 
                 if (begin == 0) {
@@ -2117,6 +2138,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (!ok) {
                 return false;
+            }
+            if (kv_hash && !deferred) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    std::vector<uint8_t> state(llama_state_seq_get_size(ctx_dft, seq_id));
+                    const size_t n_state = llama_state_seq_get_data(ctx_dft, state.data(), state.size(), seq_id);
+                    uint64_t h = 1469598103934665603ULL;
+                    for (size_t i = 0; i < n_state; ++i) {
+                        h = (h ^ state[i]) * 1099511628211ULL;
+                    }
+                    SPC_INF("MTP KV hash seq %d after pos %d: %016llx (%zu bytes)\n", (int) seq_id,
+                            (int) batch_in.pos[i_batch_end[seq_id]], (unsigned long long) h, n_state);
+                }
             }
         }
 

@@ -2243,6 +2243,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                 int                            il,
                 llm_graph_input_qwen4exp_qsa * qsa = nullptr);
 
+        // stores the ubatch's K/V of attention layer il (with idx_keys also its raw indexer keys) without attending
+        void build_layer_kv(
+                llm_graph_input_attn_kv * inp,
+                ggml_tensor *             cur,
+                ggml_tensor *             inp_pos,
+                int *                     sections,
+                int                       il,
+                bool                      idx_keys);
+
         // Qwen Sparse Attention: the pools, their positions and visibility, shared by the QSA layers
         // allow_gather: small ubatches may attend over the gathered selected cells (needs an unrotated cache)
         // il_ref: an attention layer held by mctx_attn (the trunk's first one, or the MTP block)

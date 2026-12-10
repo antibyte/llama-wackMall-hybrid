@@ -1,5 +1,7 @@
 #include "models.h"
 #include "llama-expert-lookahead.h"
+#include "llama-impl.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 
 #include <atomic>
@@ -688,6 +690,18 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(
     return cur;
 }
 
+// LLAMA_MTP_CATCHUP_KV_ONLY (also read by common/speculative.cpp): 0 (default) runs the whole MTP block for every row.
+// 1: the MTP catch-up decodes request no outputs, and a decode without outputs only writes the MTP layer's K/V, the
+// only state later draft steps read (no attention, FFN or head). 2: in addition, a draft decode that carries catch-up
+// rows runs the FFN and the head only for its output rows
+static int qwen35moe_mtp_catchup_kv_only() {
+    static const int mode = [] {
+        const char * v = std::getenv("LLAMA_MTP_CATCHUP_KV_ONLY");
+        return v && v[0] != '\0' ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 MoE
 llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params)
     : llm_graph_context(params) {
@@ -737,8 +751,13 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
 
     res->add_input(std::move(inp));
 
+    // LLAMA_MTP_CATCHUP_KV_ONLY: a decode without outputs (the catch-up) leaves only K/V behind.
+    // Its graph must not hold an unused out_ids input: set_input would find it unallocated.
+    const int  kv_only_mode = qwen35moe_mtp_catchup_kv_only();
+    const bool kv_only      = kv_only_mode > 0 && n_outputs == 0;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -758,6 +777,37 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+
+    if (kv_only) {
+        // the same K/V as the attention below writes, from the same ops in the same order
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
+
+        ggml_tensor * Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
+
+        Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+
+        if (inp_attn->self_k_rot) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot);
+        }
+        if (inp_attn->self_v_rot) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot);
+        }
+
+        // expand K last so its rope can fuse into the cache write
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+        return;
+    }
 
     ggml_tensor * Qcur_full = build_lora_mm(layer.wq, cur, layer.wq_s);
     cb(Qcur_full, "mtp_Qcur_full", il);
@@ -805,6 +855,17 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
     cb(cur, "mtp_attn_out", il);
+
+    // LLAMA_MTP_CATCHUP_KV_ONLY >= 2: everything below is per token, so drop the rows that produce no output.
+    // Not in the worst-case reserve graph (n_ubatch rows): with it there, the Qwen4 target's first 2048-row prefill
+    // could no longer allocate its compute buffer on a 6 GB card
+    bool rows_out = false;
+    if (kv_only_mode >= 2 && n_outputs < n_tokens && n_tokens < (int64_t) cparams.n_ubatch &&
+            cparams.embeddings_nextn_masked) {
+        cur      = ggml_get_rows(ctx0, cur, inp_out_ids);
+        inpSA    = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+        rows_out = true;
+    }
 
     cur = ggml_add(ctx0, cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
@@ -866,7 +927,9 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cb(cur, "h_nextn", -1);
     res->t_h_nextn= cur;
 
-    cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    if (!rows_out) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head
