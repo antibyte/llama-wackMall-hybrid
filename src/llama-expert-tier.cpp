@@ -179,17 +179,31 @@ static const ggml_tensor * tier_canon(const ggml_tensor * w) {
 // prefill (above LLAMA_EXPERT_TMAX) reads the host weights, so the GPU copies of these layers are idle until the
 // next decode graph. The scheduler stages its expert uploads there; the tier copies the weights back when the
 // scheduler returns the region.
+// LLAMA_EXPERT_LEND_PARTIAL=1 (default 0) also cuts the partial stores of a static tier into slot-sized regions of
+// adjacent stores, and the scheduler then takes its slots only from these regions (no own slot buffers).
 struct lend_region {
-    int    il   = -1;
+    int    il   = -1; // layer of a full-layer region, -1 for a run of partial stores
     char * base = nullptr;
     size_t size = 0;
+    ggml_backend_buffer_t buf = nullptr;
     int    slot = -1; // scheduler slot holding it, -1 = free
+    ggml_backend_sched_t sched = nullptr; // scheduler holding it
+    bool   excluded = false; // a store inside is read by graphs above LLAMA_EXPERT_TMAX: never lent
     std::vector<std::pair<store *, const ggml_tensor *>> stores; // store, host weight
 };
 static std::vector<lend_region> g_lend;
 static ggml_backend_buffer_t g_buf_gpu = nullptr;
 static uint64_t g_lend_restores = 0;
 static double   g_lend_restore_ms = 0.0;
+static bool     g_build_wide = false; // the graph being built has more tokens than LLAMA_EXPERT_TMAX
+
+static bool lend_partial_requested() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_EXPERT_LEND_PARTIAL");
+        return e && atoi(e) != 0;
+    }();
+    return v;
+}
 
 // LLAMA_EXPERT_HOT_SET: CSV "layer,expert" naming the experts to pin per
 // physical layer (static, any count per layer); visits of a looped layer
@@ -374,7 +388,12 @@ static void warm_invariant_abort(const layer_tier & L, const char * where) {
     }
 }
 
+// LLAMA_EXPERT_LEND_PARTIAL: lent store memory holds the scheduler's staged experts; every tier write into a store
+// first takes the lent regions back (defined with the lend regions below)
+static void reclaim_before_store_write();
+
 static void upload_warm_maps(layer_tier & L) {
+    reclaim_before_store_write();
     const auto & lut = L.warm_cache.lut();
     const int sentinel = L.warm_cache.sentinel();
     for (auto & kv : L.ws) {
@@ -566,6 +585,7 @@ static void poll_async_completions() {
 
 static bool schedule_async_copy(layer_tier & L, llama_expert_cache::state & next,
         int expert, const llama_expert_cache::insertion & target) {
+    reclaim_before_store_write();
     const int job_index = reserve_async_job();
     if (job_index < 0) {
         return false;
@@ -786,6 +806,7 @@ static bool parse_heat_csv(const std::string & path, int n_layer, int n_expert,
 }
 
 static void copy_expert_to_slot(const layer_tier & L, int expert, int slot) {
+    reclaim_before_store_write();
     const int64_t started = ggml_time_us();
     uint64_t copied = 0;
     for (const auto & kv : L.ws) {
@@ -1150,6 +1171,7 @@ static bool maybe_repin_fixed(layer_tier & L) {
     }
     next_slots[selected.slot] = selected.replacement;
 
+    reclaim_before_store_write();
     for (auto & kv : L.ws) {
         const ggml_tensor * w = kv.first;
         store & st = *kv.second;
@@ -1739,7 +1761,8 @@ static void build_lend_regions() {
             continue;
         }
         lend_region & r = by_layer[s.il];
-        r.il = s.il;
+        r.il  = s.il;
+        r.buf = s.w_hot->buffer;
         r.stores.push_back({&s, w});
         for (ggml_tensor * t : {s.w_hot, s.lut}) {
             char * a   = (char *) t->data;
@@ -1770,44 +1793,226 @@ static void build_lend_regions() {
     }
 }
 
+// LLAMA_EXPERT_LEND_RESTORE_STAGED=1 (default 0): a returned region is written back through two pinned staging
+// buffers on a stream of its own, the CPU copy of one chunk overlapping the transfer of the other, instead of one
+// blocking copy per expert slice from the mapped model (which runs at 3.7-5.5 GB/s)
+static bool lend_restore_staged_requested() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_EXPERT_LEND_RESTORE_STAGED");
+        return e && atoi(e) != 0;
+    }();
+    return v;
+}
+
+struct restore_stager {
+    bool                  tried   = false;
+    ggml_backend_t        backend = nullptr;
+    ggml_backend_buffer_t buf[2]  = {};
+    ggml_backend_event_t  ev[2]   = {};
+    char *                ptr[2]  = {};
+    bool                  pending[2] = {};
+    size_t                cap     = 0;
+};
+static restore_stager g_rs;
+
+static bool restore_stager_ready(ggml_backend_buffer_t dst) {
+    if (g_rs.tried) {
+        return g_rs.backend != nullptr;
+    }
+    g_rs.tried = true;
+    ggml_backend_dev_t dev = dst ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst)) : nullptr;
+    ggml_backend_dev_props props = {};
+    if (dev) {
+        ggml_backend_dev_get_props(dev, &props);
+    }
+    ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    if (!dev || !props.caps.async || !props.caps.events || !host_buft) {
+        TIER_LOG("expert_tier: LLAMA_EXPERT_LEND_RESTORE_STAGED needs async copies, events and pinned host memory\n");
+        return false;
+    }
+    g_rs.cap = 32u << 20;
+    bool ok = (g_rs.backend = ggml_backend_dev_init(dev, nullptr)) != nullptr;
+    for (int b = 0; ok && b < 2; ++b) {
+        g_rs.buf[b] = ggml_backend_buft_alloc_buffer(host_buft, g_rs.cap);
+        g_rs.ev[b]  = ggml_backend_event_new(dev);
+        ok = g_rs.buf[b] && g_rs.ev[b];
+        g_rs.ptr[b] = ok ? (char *) ggml_backend_buffer_get_base(g_rs.buf[b]) : nullptr;
+    }
+    if (!ok) {
+        TIER_LOG("expert_tier: cannot allocate the lend restore staging buffers, restoring with blocking copies\n");
+        for (int b = 0; b < 2; ++b) {
+            if (g_rs.ev[b]) {
+                ggml_backend_event_free(g_rs.ev[b]);
+            }
+            if (g_rs.buf[b]) {
+                ggml_backend_buffer_free(g_rs.buf[b]);
+            }
+            g_rs.ev[b] = nullptr;
+            g_rs.buf[b] = nullptr;
+        }
+        if (g_rs.backend) {
+            ggml_backend_free(g_rs.backend);
+        }
+        g_rs.backend = nullptr;
+        return false;
+    }
+    TIER_LOG("expert_tier: lent regions are restored through 2 x %zu MiB pinned staging buffers\n", g_rs.cap >> 20);
+    return true;
+}
+
+// collects the writes of one restore; staged: packed into the pinned buffers, else one blocking copy each
+struct restore_writer {
+    struct piece { ggml_tensor * t; size_t off; size_t size; size_t at; };
+    bool staged = false;
+    int  b      = 0;
+    size_t used = 0;
+    std::vector<piece> pieces;
+
+    void flush() {
+        if (used == 0) {
+            return;
+        }
+        for (const piece & p : pieces) {
+            ggml_backend_tensor_set_async(g_rs.backend, p.t, g_rs.ptr[b] + p.at, p.off, p.size);
+        }
+        ggml_backend_event_record(g_rs.ev[b], g_rs.backend);
+        g_rs.pending[b] = true;
+        pieces.clear();
+        used = 0;
+        b ^= 1;
+        if (g_rs.pending[b]) {
+            ggml_backend_event_synchronize(g_rs.ev[b]);
+            g_rs.pending[b] = false;
+        }
+    }
+    void write(ggml_tensor * t, const void * src, size_t off, size_t size) {
+        if (!staged) {
+            ggml_backend_tensor_set(t, src, off, size);
+            return;
+        }
+        while (size > 0) {
+            if (used == g_rs.cap) {
+                flush();
+            }
+            const size_t n = std::min(size, g_rs.cap - used);
+            memcpy(g_rs.ptr[b] + used, src, n);
+            pieces.push_back({t, off, n, used});
+            used += n;
+            off  += n;
+            src   = (const char *) src + n;
+            size -= n;
+        }
+    }
+    void finish() {
+        if (staged) {
+            flush();
+            ggml_backend_synchronize(g_rs.backend);
+            g_rs.pending[0] = g_rs.pending[1] = false;
+        }
+    }
+};
+
 // copies the host weights (and the identity LUT of a full store) back over a returned region
 static void restore_lend_region(lend_region & r) {
     const auto t0 = std::chrono::steady_clock::now();
+    restore_writer out;
+    out.staged = lend_restore_staged_requested() &&
+            restore_stager_ready(r.buf ? r.buf : (r.stores.empty() ? nullptr : r.stores[0].first->w_hot->buffer));
+    static std::vector<char> zeros;
     for (auto & [s, w] : r.stores) {
         const int64_t n_expert = w->ne[2];
         const size_t  slice    = ggml_nbytes(w)/n_expert;
         const int     n_layer  = (int) g_layers.size();
         const layer_tier * L = s->il >= 0 && s->il < n_layer ? &g_layers[(size_t) s->il] : nullptr;
-        bool identity = L && (int) L->slot_expert.size() >= n_expert;
+        // the published LUT says which expert each slot must hold (fixed and warm slots alike)
+        const int32_t sentinel = (int32_t) (ggml_nbytes(s->w_hot)/slice - 1);
+        bool identity = L && (int64_t) L->lut_host.size() == n_expert;
         for (int64_t e = 0; identity && e < n_expert; ++e) {
-            identity = L->slot_expert[e] == e;
+            identity = L->lut_host[e] == e;
         }
         if (identity) {
-            ggml_backend_tensor_set(s->w_hot, w->data, 0, ggml_nbytes(w));
+            out.write(s->w_hot, w->data, 0, ggml_nbytes(w));
         } else if (L) {
-            for (int64_t sl = 0; sl < n_expert && sl < (int64_t) L->slot_expert.size(); ++sl) {
-                const int32_t e = L->slot_expert[sl];
-                if (e >= 0) {
-                    ggml_backend_tensor_set(s->w_hot, (const char *) w->data + slice*e, slice*sl, slice);
+            for (int64_t e = 0; e < n_expert && e < (int64_t) L->lut_host.size(); ++e) {
+                const int32_t sl = L->lut_host[e];
+                if (sl >= 0 && sl < sentinel) {
+                    out.write(s->w_hot, (const char *) w->data + slice*e, slice*sl, slice);
                 }
             }
         }
         // the sentinel slot stays zero; full stores never route to it, but keep the invariant
-        std::vector<char> zeros(slice, 0);
-        ggml_backend_tensor_set(s->w_hot, zeros.data(), slice*(ggml_nbytes(s->w_hot)/slice - 1), slice);
+        if (zeros.size() < slice) {
+            zeros.assign(slice, 0);
+        }
+        out.write(s->w_hot, zeros.data(), slice*(size_t) sentinel, slice);
         if (L) {
-            ggml_backend_tensor_set(s->lut, L->lut_host.data(), 0, n_expert*sizeof(int32_t));
+            out.write(s->lut, L->lut_host.data(), 0, n_expert*sizeof(int32_t));
         }
     }
+    out.finish();
     g_lend_restores++;
     g_lend_restore_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-static bool lend_get(void *, int slot, size_t size, ggml_backend_buffer_t * buffer, void ** base) {
+// Runs of adjacent partial stores, each cut once it holds a prefetch slot (the largest host expert weight). A run
+// ends at memory of a full store and never splits a store, so a restore writes only inside its own region.
+static void build_partial_lend_regions(size_t slot_size) {
+    std::unordered_map<const ggml_tensor *, std::pair<store *, const ggml_tensor *>> owner;
+    for (auto & [w, s] : g_stores) {
+        owner[s.w_hot] = {&s, w};
+        owner[s.lut]   = {&s, w};
+    }
+    struct item { char * a; char * b; ggml_backend_buffer_t buf; store * s; const ggml_tensor * w; };
+    std::vector<item> items;
+    for (ggml_tensor * t = ggml_get_first_tensor(g_ctx_gpu); t; t = ggml_get_next_tensor(g_ctx_gpu, t)) {
+        auto it = owner.find(t);
+        store * s = it == owner.end() ? nullptr : it->second.first;
+        items.push_back({(char *) t->data, (char *) t->data + ggml_nbytes(t), t->buffer, s,
+                it == owner.end() ? nullptr : it->second.second});
+    }
+    std::sort(items.begin(), items.end(), [](const item & x, const item & y) { return x.a < y.a; });
+
+    const size_t n_before = g_lend.size();
+    lend_region r;
+    std::map<const store *, int> n_seen; // tensors of each store inside the run (w_hot and lut)
+    for (const item & it : items) {
+        if (!it.s || it.s->full || (r.buf && it.buf != r.buf)) {
+            r = lend_region();
+            n_seen.clear();
+            if (!it.s || it.s->full) {
+                continue;
+            }
+        }
+        if (n_seen[it.s]++ == 0) {
+            r.stores.push_back({it.s, it.w});
+        }
+        r.buf  = it.buf;
+        r.base = r.base ? std::min(r.base, it.a) : it.a;
+        r.size = (size_t) (std::max(it.b, r.base + r.size) - r.base);
+        bool whole = true;
+        for (const auto & [s, n] : n_seen) {
+            whole = whole && n == 2;
+        }
+        if (whole && r.size >= slot_size) {
+            g_lend.push_back(r);
+            r = lend_region();
+            n_seen.clear();
+        }
+    }
+    size_t lent = 0;
+    for (size_t i = n_before; i < g_lend.size(); ++i) {
+        lent += g_lend[i].size;
+    }
+    TIER_LOG("%s: %zu regions of partial stores lend %.2f MiB to the prefill expert prefetch (slot %.2f MiB)\n",
+            __func__, g_lend.size() - n_before, lent/(1024.0*1024.0), slot_size/(1024.0*1024.0));
+}
+
+static bool lend_get(void * user, int slot, size_t size, ggml_backend_buffer_t * buffer, void ** base) {
     for (auto & r : g_lend) {
-        if (r.slot < 0 && r.size >= size) {
+        if (r.slot < 0 && !r.excluded && r.size >= size) {
             r.slot  = slot;
-            *buffer = g_buf_gpu;
+            r.sched = (ggml_backend_sched_t) user;
+            *buffer = r.buf;
             *base   = r.base;
             return true;
         }
@@ -1815,20 +2020,168 @@ static bool lend_get(void *, int slot, size_t size, ggml_backend_buffer_t * buff
     return false;
 }
 
-static void lend_put(void *, int slot, bool written) {
-    for (auto & r : g_lend) {
-        if (r.slot == slot) {
-            if (written) {
-                restore_lend_region(r);
+// LLAMA_EXPERT_LEND_VERIFY=1 (debug, default 0): reads a returned region back before and after its restore and
+// compares the pinned slots, the sentinel slot and the LUT of every store with the host weights
+static size_t lend_region_mismatches(const lend_region & r, size_t & n_slots_checked) {
+    size_t n_bad = 0;
+    n_slots_checked = 0;
+    std::vector<char> got;
+    std::vector<int32_t> lut;
+    for (const auto & [s, w] : r.stores) {
+        const int64_t n_expert = w->ne[2];
+        const size_t  slice    = ggml_nbytes(w)/n_expert;
+        const size_t  n_slots  = ggml_nbytes(s->w_hot)/slice;
+        if (s->il < 0 || s->il >= (int) g_layers.size()) {
+            n_bad++;
+            continue;
+        }
+        const layer_tier & L = g_layers[(size_t) s->il];
+        got.resize(ggml_nbytes(s->w_hot));
+        ggml_backend_tensor_get(s->w_hot, got.data(), 0, got.size());
+        std::vector<int32_t> slot_expert(n_slots, -1); // from the published LUT: fixed and warm slots
+        for (int64_t e = 0; e < n_expert && e < (int64_t) L.lut_host.size(); ++e) {
+            const int32_t sl = L.lut_host[e];
+            if (sl >= 0 && (size_t) sl < n_slots - 1) {
+                slot_expert[(size_t) sl] = (int32_t) e;
             }
-            r.slot = -1;
+        }
+        for (size_t sl = 0; sl < n_slots; ++sl) {
+            const int32_t e = slot_expert[sl];
+            const char * g = got.data() + slice*sl;
+            if (e >= 0) {
+                n_bad += memcmp(g, (const char *) w->data + slice*e, slice) != 0;
+            } else if (sl == n_slots - 1) {
+                n_bad += std::any_of(g, g + slice, [](char c) { return c != 0; });
+            } else {
+                continue;
+            }
+            n_slots_checked++;
+        }
+        lut.resize(n_expert);
+        ggml_backend_tensor_get(s->lut, lut.data(), 0, n_expert*sizeof(int32_t));
+        n_bad += lut != L.lut_host;
+    }
+    return n_bad;
+}
+
+static void lend_put(void * user, int slot, bool written) {
+    static const bool verify = getenv("LLAMA_EXPERT_LEND_VERIFY") && atoi(getenv("LLAMA_EXPERT_LEND_VERIFY")) != 0;
+    for (auto & r : g_lend) {
+        if (r.slot == slot && r.sched == (ggml_backend_sched_t) user) {
+            if (written) {
+                size_t n_checked = 0;
+                const size_t n_bad_before = verify ? lend_region_mismatches(r, n_checked) : 0;
+                const double ms0 = g_lend_restore_ms;
+                restore_lend_region(r);
+                if (r.il < 0 && g_lend_restores <= 8) {
+                    TIER_LOG("expert_tier: restored a lent region of %.2f MiB in %.1f ms\n",
+                            r.size/(1024.0*1024.0), g_lend_restore_ms - ms0);
+                }
+                if (verify) {
+                    const size_t n_bad = lend_region_mismatches(r, n_checked);
+                    TIER_LOG("expert_tier: verify lent region of %.2f MiB: %zu stores, %zu slots, %zu mismatches before the restore, %zu after\n",
+                            r.size/(1024.0*1024.0), r.stores.size(), n_checked, n_bad_before, n_bad);
+                }
+            }
+            r.slot  = -1;
+            r.sched = nullptr;
         }
     }
 }
 
+// the scheduler synchronizes and returns its slots; the regions are restored before the caller's graph runs
+static void reclaim_lent_regions() {
+    for (auto & r : g_lend) {
+        if (r.slot >= 0 && r.sched) {
+            ggml_backend_sched_prefetch_release(r.sched);
+        }
+    }
+}
+
+static void reclaim_before_store_write() {
+    for (const auto & r : g_lend) {
+        if (r.slot >= 0) {
+            reclaim_lent_regions();
+            return;
+        }
+    }
+}
+
+// warm slots: copies still in flight from the last decode land and publish before a store is lent, so nothing
+// writes into a lent region during the wide phase (wide graphs admit no warm experts)
+static void drain_async_for_lend() {
+    if (!g_prefetch_ready) {
+        return;
+    }
+    for (;;) {
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lock(g_async_mutex);
+            for (const auto & job : g_async_jobs) {
+                busy = busy || (job.active && !job.completed);
+            }
+        }
+        if (!busy) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+    poll_async_completions();
+    for (auto & L : g_layers) {
+        if (L.warm_enabled && L.warm_maps_dirty) {
+            upload_warm_maps(L);
+            warm_invariant_abort(L, "lend");
+        }
+    }
+}
+
+// a store read by a graph above LLAMA_EXPERT_TMAX (e.g. the rows of the last layer cut to the outputs) stays home
+static void note_store_read(const store & s) {
+    if (!g_build_wide || g_lend.empty()) {
+        return;
+    }
+    for (auto & r : g_lend) {
+        if (r.excluded) {
+            continue;
+        }
+        for (const auto & rs : r.stores) {
+            if (rs.first == &s) {
+                if (r.slot >= 0 && r.sched) {
+                    ggml_backend_sched_prefetch_release(r.sched);
+                }
+                r.excluded = true;
+                TIER_LOG("expert_tier: layer %d is read by graphs above LLAMA_EXPERT_TMAX, its region is not lent\n", s.il);
+                break;
+            }
+        }
+    }
+}
+
+void begin_ubatch(uint32_t n_tokens) {
+    // full-layer lending (LLAMA_EXPERT_HOT_SET) keeps its split-time hand-back unchanged
+    if (!lend_partial_requested()) {
+        return;
+    }
+    const bool wide = n_tokens > (uint32_t) g_tmax;
+    if (wide && !g_build_wide && !g_lend.empty()) {
+        drain_async_for_lend();
+    }
+    g_build_wide = wide;
+    if (!g_build_wide) {
+        reclaim_lent_regions();
+    }
+}
+
 void attach_prefetch_provider(ggml_backend_sched_t sched) {
-    if (sched && !g_lend.empty()) {
-        ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, nullptr);
+    if (!sched) {
+        return;
+    }
+    if (lend_partial_requested()) {
+        // the regions appear once the tier is fitted, after the compute buffers are reserved
+        ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, sched);
+        ggml_backend_sched_set_prefetch_borrow_only(sched, true);
+    } else if (!g_lend.empty()) {
+        ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, sched);
     }
 }
 
@@ -2759,6 +3112,26 @@ void init(const llama_model & model) {
             build_lend_regions();
         }
     }
+    if (lend_partial_requested()) {
+        if (g_adapt) {
+            TIER_LOG("%s: LLAMA_EXPERT_LEND_PARTIAL needs fixed hot slots (no adaptation)\n", __func__);
+        } else {
+            // the scheduler asks for slots of its largest host expert weight
+            size_t slot_size = 0;
+            for (const llama_layer & l : model.layers) {
+                for (const ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+                    if (w && w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
+                        slot_size = std::max(slot_size, ggml_nbytes(w));
+                    }
+                }
+            }
+            build_partial_lend_regions(slot_size);
+        }
+    }
+    if (lend_restore_staged_requested() && !g_lend.empty()) {
+        // allocate the staging buffers now, not on the first request's critical path
+        restore_stager_ready(g_lend[0].buf);
+    }
 
     if (g_prefetch_requested) {
         if (g_W <= 0) {
@@ -3026,6 +3399,7 @@ ggml_tensor * build_hot_ids(ggml_context * ctx, ggml_tensor * w, ggml_tensor * i
     if (it == g_stores.end() || ids->ne[1] > (int64_t) g_tmax) {
         return nullptr;
     }
+    note_store_read(it->second);
 
     return map_hot_ids(ctx, it->second, ids);
 }
@@ -3042,6 +3416,7 @@ ggml_tensor * build_mul_mat_id(
     }
 
     const store & s = it->second;
+    note_store_read(s);
 
     if (!hot_ids) {
         hot_ids = map_hot_ids(ctx, s, ids);

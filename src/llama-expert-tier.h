@@ -68,6 +68,19 @@ struct llama_model;
 //                                 adaptation, warm slots, and stats are disabled
 //   LLAMA_EXPERT_RAM_LOCK_GIB - mlock this many GiB of the cold experts with the
 //                               highest seed scores (static tier only)
+//   LLAMA_EXPERT_LEND_FULL - 0: fully pinned hot-set layers keep their memory during
+//                            prefill (default 1: they lend it to the expert prefetch)
+//   LLAMA_EXPERT_LEND_PARTIAL - 1: the partial stores (fixed and warm slots, no adaptation)
+//                               lend their memory too, in slot-sized runs, and the scheduler
+//                               takes its GGML_SCHED_PREFETCH_EXPERTS slots only from the
+//                               tier; the stores are restored from the published LUT before
+//                               the next graph at or below LLAMA_EXPERT_TMAX, and before any
+//                               tier write into them (default 0)
+//   LLAMA_EXPERT_LEND_RESTORE_STAGED - 1: restore lent regions through two pinned staging
+//                                      buffers on their own stream (default 0: one blocking
+//                                      copy per expert slice)
+//   LLAMA_EXPERT_LEND_VERIFY - 1: debug, compare each returned region with the host
+//                              weights before and after its restore (default 0)
 //   LLAMA_EXPERT_TAIL_SKIP - R > 0: cold experts that every token of the batch
 //                            routes at 0-based top-k rank >= R are skipped
 //                            (zero contribution, no renormalisation; lossy)
@@ -106,9 +119,13 @@ void configure_request_scoped(bool enabled);
 // common.cpp or an explicit LLAMA_EXPERT_* environment control is present
 void init(const llama_model & model);
 
-// lends the memory of fully pinned hot-set layers to the scheduler's prefill expert prefetch
-// (no-op unless LLAMA_EXPERT_HOT_SET pins whole layers)
+// lends the memory of fully pinned hot-set layers (and with LLAMA_EXPERT_LEND_PARTIAL of partial
+// stores) to the scheduler's prefill expert prefetch
 void attach_prefetch_provider(ggml_backend_sched_t sched);
+
+// call before the graph of a ubatch is built or reused: a graph at or below LLAMA_EXPERT_TMAX reads
+// the stores, so the lent regions are restored first
+void begin_ubatch(uint32_t n_tokens);
 
 // drop-in replacement for ggml_mul_mat_id on MoE expert weights:
 // hot part on the GPU via the pinned store, cold part on the CPU via

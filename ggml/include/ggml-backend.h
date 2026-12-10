@@ -355,6 +355,10 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_prefetch_provider(ggml_backend_sched_t sched,
             ggml_backend_sched_prefetch_get_t get, ggml_backend_sched_prefetch_put_t put, void * user);
 
+    // Prefetch slots only from the provider: no own slot buffers, and a split without a region copies its experts
+    // the usual way instead of disabling prefetch. The copies keep their compute-buffer memory (no slot 0 binding).
+    GGML_API void                 ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, bool borrow_only);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

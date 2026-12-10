@@ -871,6 +871,7 @@ struct ggml_backend_sched {
     ggml_backend_sched_prefetch_get_t prefetch_get;
     ggml_backend_sched_prefetch_put_t prefetch_put;
     void * prefetch_provider_user;
+    bool prefetch_borrow_only; // see set_prefetch_borrow_only
     ggml_backend_event_t prefetch_ready[GGML_SCHED_MAX_PREFETCH_SLOTS];
     ggml_backend_event_t prefetch_free[GGML_SCHED_MAX_PREFETCH_SLOTS];
     bool prefetch_used[GGML_SCHED_MAX_PREFETCH_SLOTS];
@@ -1724,6 +1725,12 @@ static bool ggml_backend_sched_prefetch_init(
             n_ready++;
             continue;
         }
+        if (sched->prefetch_borrow_only && sched->prefetch_slots[i] != NULL) {
+            // a borrowed region is never grown in place: return it and ask for a larger one
+            ggml_backend_synchronize(split_backend);
+            ggml_backend_synchronize(sched->prefetch_backend);
+            ggml_backend_sched_prefetch_slot_free(sched, i);
+        }
         // borrowed memory first: it costs no free VRAM
         ggml_backend_buffer_t buf = NULL;
         void * base = NULL;
@@ -1738,6 +1745,24 @@ static bool ggml_backend_sched_prefetch_init(
         }
     }
     if (n_ready == n_slots) {
+        return true;
+    }
+    if (sched->prefetch_borrow_only) {
+        // the round robin uses slots 0..n-1: count the ready prefix
+        n_ready = 0;
+        while (n_ready < n_slots && sched->prefetch_slots[n_ready] != NULL && sched->prefetch_size[n_ready] >= size) {
+            n_ready++;
+        }
+        if (n_ready == 0) {
+            // no region now: this split copies the usual way, later splits ask again
+            return false;
+        }
+        if (!slot0_only && n_ready < sched->prefetch_n_slots) {
+            sched->prefetch_n_slots = n_ready;
+            sched->prefetch_cur = 0;
+            GGML_LOG_WARN("%s: expert prefetch reduced to %d borrowed slot(s) of %zu MiB\n",
+                __func__, n_ready, size / (1024 * 1024));
+        }
         return true;
     }
     n_ready = 0;
@@ -1822,6 +1847,10 @@ static void ggml_backend_sched_prefetch_bind_copies(ggml_backend_sched_t sched) 
     }
     if (split_backend == NULL) {
         ggml_backend_sched_prefetch_release(sched);
+        return;
+    }
+    if (sched->prefetch_borrow_only) {
+        // the copies keep their gallocr memory, so the compute buffer does not depend on the provider
         return;
     }
 
@@ -2724,6 +2753,11 @@ void ggml_backend_sched_set_prefetch_provider(ggml_backend_sched_t sched,
     sched->prefetch_get           = get;
     sched->prefetch_put           = put;
     sched->prefetch_provider_user = user;
+}
+
+void ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, bool borrow_only) {
+    GGML_ASSERT(sched);
+    sched->prefetch_borrow_only = borrow_only;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
