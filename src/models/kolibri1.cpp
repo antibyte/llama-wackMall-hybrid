@@ -366,19 +366,63 @@ ggml_tensor * llama_model_kolibri1::graph::build_attn_sparse(
     }
     GGML_ASSERT(pool != nullptr);
 
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q_route, k_route, w_route, pool); // [n_kv, n_tokens]
-    cb(score, "route_score", il);
-
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, std::min<int64_t>(hparams.indexer_top_k, n_kv));
-    cb(top_k, "route_top_k", il);
+    // LLAMA_KOLIBRI1_SPARSE_QCHUNK=N (default 0 = off): the indexer scores, the top-k selection, the sparse mask and
+    // the attention run per N queries. The [n_kv, n_tokens] temporaries of a layer shrink to [n_kv, N], so a large
+    // context leaves more VRAM for hot experts; the candidate pool shared by the layers stays [n_kv, n_tokens].
+    static const int64_t q_chunk = [] {
+        const char * env = getenv("LLAMA_KOLIBRI1_SPARSE_QCHUNK");
+        return env ? std::max<int64_t>(0, atoll(env)) : 0;
+    }();
+    const int64_t chunk = q_chunk > 0 && q_chunk < n_tokens ? q_chunk : n_tokens;
 
     // the selected keys and the keys every query attends to, the selection and the inputs are causal
     ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, 1), 0.0f);
-    ggml_tensor * kq_mask = ggml_top_k_mask(ctx0, keep, top_k, score, nullptr, inp_sparse->always);
-    kq_mask = ggml_reshape_4d(ctx0, kq_mask, n_kv, n_tokens, 1, 1);
-    cb(kq_mask, "kq_mask_sparse", il);
 
-    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, kq_mask, nullptr, nullptr, kq_scale, il);
+    // the chunks write into one output made before the first chunk, so that the temporaries of every chunk reuse
+    // one region (outputs concatenated between the temporaries fragmented the compute buffer: +140 MiB per chunk)
+    ggml_tensor * cur = nullptr;
+    const bool into_out = chunk < n_tokens && ggml_is_contiguous(q_cur);
+    if (into_out) {
+        cur = ggml_reshape_2d(ctx0, ggml_scale(ctx0, q_cur, 0.0f), q_cur->ne[0]*q_cur->ne[1], n_tokens);
+        cb(cur, "kqv_chunks", il);
+        ggml_build_forward_expand(gf, cur);
+    }
+    for (int64_t i0 = 0; i0 < n_tokens; i0 += chunk) {
+        const int64_t nt = std::min(chunk, n_tokens - i0);
+
+        // the queries [i0, i0 + nt) of every per-token input (all are contiguous in the token dimension)
+        auto rows = [&](ggml_tensor * t) {
+            if (nt == n_tokens) {
+                return t;
+            }
+            return t->ne[2] == 1 ? ggml_view_2d(ctx0, t, t->ne[0], nt, t->nb[1], i0*t->nb[1])
+                                 : ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], nt, t->nb[1], t->nb[2], i0*t->nb[2]);
+        };
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, rows(q_route), k_route, rows(w_route), rows(pool)); // [n_kv, nt]
+        cb(score, "route_score", il);
+
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, std::min<int64_t>(hparams.indexer_top_k, n_kv));
+        cb(top_k, "route_top_k", il);
+
+        ggml_tensor * kq_mask = ggml_top_k_mask(ctx0, keep, top_k, score, nullptr, rows(inp_sparse->always));
+        kq_mask = ggml_reshape_4d(ctx0, kq_mask, n_kv, nt, 1, 1);
+        cb(kq_mask, "kq_mask_sparse", il);
+
+        ggml_tensor * out = build_attn_mha(rows(q_cur), k, v, nullptr, kq_mask, nullptr, nullptr, kq_scale, il);
+        cb(out, "kqv_chunk", il);
+        if (into_out) {
+            GGML_ASSERT(out->ne[0] == cur->ne[0] && out->type == cur->type);
+            cur = ggml_set_2d_inplace(ctx0, cur, out, cur->nb[1], i0*cur->nb[1]);
+        } else {
+            cur = cur ? ggml_concat(ctx0, cur, out, 1) : out;
+        }
+        if (nt < n_tokens) {
+            // chunk by chunk in the graph order: the graph visits the later sources first, which would run every
+            // chunk's attention before the first write and keep all their outputs alive
+            ggml_build_forward_expand(gf, cur);
+        }
+    }
     cb(cur, "kqv_out", il);
 
     return build_lora_mm(layer.wo, cur, layer.wo_s);

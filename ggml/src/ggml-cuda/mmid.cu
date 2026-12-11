@@ -23,7 +23,9 @@ static_assert(sizeof(mm_ids_helper_store) == 4, "unexpected size for mm_ids_help
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
 // The upper and lower bounds for the ith expert in the compact src1 tensor are stored in expert_bounds[i:i+1].
-template <int n_expert_used_template>
+// direct: no shared memory. A first pass counts the columns of the lower experts, the second writes the
+// outputs in place (for batches whose worst-case store does not fit into the shared memory of a block).
+template <int n_expert_used_template, bool direct>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
@@ -38,6 +40,28 @@ static __global__ void mm_ids_helper(
     int nex_prev   = 0; // Number of columns for experts with a lower index.
     int it_compact = 0; // Running index for the compact slice of this expert.
 
+    if constexpr (direct) {
+        for (int i = threadIdx.x; i < n_tokens*n_expert_used; i += warp_size) {
+            const int expert_used = ids[(i / n_expert_used)*si1 + i % n_expert_used];
+            nex_prev += expert_used >= 0 && expert_used < expert;
+        }
+        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+    }
+
+    // column itc of this expert's compact slice is token it, slot iex_used
+    auto emit = [&](const int itc, const int it, const int iex_used) {
+        if constexpr (direct) {
+            ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
+            if (write_inverse) {
+                ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+            } else {
+                ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            }
+        } else {
+            store[itc] = mm_ids_helper_store(it, iex_used);
+        }
+    };
+
     if constexpr (n_expert_used_template == 0) {
         // Generic implementation. With expert tiering, several slots of one
         // token can map to the same (sentinel) expert, so count hits per
@@ -46,7 +70,9 @@ static __global__ void mm_ids_helper(
             int cnt = 0;
             for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
                 const int expert_used = ids[it*si1 + iex];
-                nex_prev += expert_used >= 0 && expert_used < expert;
+                if constexpr (!direct) {
+                    nex_prev += expert_used >= 0 && expert_used < expert;
+                }
                 cnt += expert_used == expert;
             }
 
@@ -65,7 +91,7 @@ static __global__ void mm_ids_helper(
             if (n_hit > 0) {
                 for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
                     if (ids[it*si1 + iex] == expert) {
-                        store[it_compact + rank] = mm_ids_helper_store(it, iex);
+                        emit(it_compact + rank, it, iex);
                         rank++;
                     }
                 }
@@ -83,7 +109,9 @@ static __global__ void mm_ids_helper(
             const int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
                 ids[it*si1 + iex] : INT_MAX;
             const bool hit = expert_used >= 0 && expert_used == expert;
-            nex_prev += expert_used >= 0 && expert_used < expert;
+            if constexpr (!direct) {
+                nex_prev += expert_used >= 0 && expert_used < expert;
+            }
 
             // With expert tiering, several slots of one token can map to the same
             // (sentinel) expert, so count hits per token instead of "any" and give
@@ -114,25 +142,27 @@ static __global__ void mm_ids_helper(
             }
 
             if (hit) {
-                store[it_compact + it_compact_add_lower + rank] = mm_ids_helper_store(it, iex);
+                emit(it_compact + it_compact_add_lower + rank, it, iex);
             }
 
             // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
             it_compact += __shfl_sync(0xFFFFFFFF, it_compact_add_lower + n_hit, warp_size - 1, warp_size);
         }
     }
-    nex_prev = warp_reduce_sum<warp_size>(nex_prev);
+    if constexpr (!direct) {
+        nex_prev = warp_reduce_sum<warp_size>(nex_prev);
 
-    for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
-        const mm_ids_helper_store store_it = store[itc];
-        const int it       = store_it.it();
-        const int iex_used = store_it.iex_used();
-        ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
-        // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
-        if (write_inverse) {
-            ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
-        } else {
-            ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+        for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
+            const mm_ids_helper_store store_it = store[itc];
+            const int it       = store_it.it();
+            const int iex_used = store_it.iex_used();
+            ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
+            // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
+            if (write_inverse) {
+                ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+            } else {
+                ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            }
         }
     }
 
@@ -159,15 +189,27 @@ static void launch_mm_ids_helper(
     const int id = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
-    CUDA_SET_SHARED_MEMORY_LIMIT(mm_ids_helper<n_expert_used_template>, smpbo);
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     // with expert tiering (.hot stores), ids can map several slots of one token
     // to the same (sentinel) expert; only then size for the true worst case
     const size_t nbytes_shared = (tiered_hot ? n_tokens*n_expert_used_var : n_tokens)*sizeof(mm_ids_helper_store);
-    GGML_ASSERT(nbytes_shared <= smpbo);
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
+
+    // GGML_CUDA_MMID_DIRECT: 0 (default) = the shared-memory store, the direct kernel only for batches whose
+    // store does not fit (tiered 4096-token ubatches with top-6: 96 KiB > 64 KiB on Turing); 1 = always direct
+    static const bool force_direct = [] {
+        const char * env = getenv("GGML_CUDA_MMID_DIRECT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (force_direct || nbytes_shared > smpbo) {
+        mm_ids_helper<n_expert_used_template, true><<<num_blocks, block_size, 0, stream>>>
+            (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+        return;
+    }
+
+    CUDA_SET_SHARED_MEMORY_LIMIT((mm_ids_helper<n_expert_used_template, false>), smpbo);
+    mm_ids_helper<n_expert_used_template, false><<<num_blocks, block_size, nbytes_shared, stream>>>
         (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
 }
 
