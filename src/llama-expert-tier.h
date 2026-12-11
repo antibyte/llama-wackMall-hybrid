@@ -87,6 +87,24 @@ struct llama_model;
 //   LLAMA_EXPERT_PAGE_PREFETCH - top-m predicted experts of the next layer whose
 //                                cold slabs are read ahead from the page cache
 //                                (0 = off, default)
+//   LLAMA_EXPERT_PROMPT_REPLAN - N > 0: after a prompt, up to N fixed residents per
+//                                layer that the prompt routed to least are swapped
+//                                for its most-routed cold experts (static tier only,
+//                                once before the first decode graph; default 0)
+//   LLAMA_EXPERT_PROMPT_REPLAN_MIN_TOKENS - prompts with fewer counted tokens keep
+//                                the hot set (default 128)
+//   LLAMA_EXPERT_PROMPT_REPLAN_UBATCH - graphs with at least this many tokens are
+//                                counted as prompt, smaller ones trigger the
+//                                replan (default 32)
+//   LLAMA_EXPERT_PROMPT_REPLAN_SEED_WEIGHT - w >= 0: an expert's value is its share of
+//                                the prompt's selections + w x its share of the
+//                                seed/learned score (default 0 = prompt only)
+//   LLAMA_EXPERT_PROMPT_REPLAN_PAGES - 0: no page hints; 1 (default): read the demoted
+//                                experts' host pages at once (WILLNEED); 2: also page
+//                                out the promoted experts' host pages (MADV_PAGEOUT)
+//   LLAMA_EXPERT_PROMPT_REPLAN_TRACE - 1: log per request which share of the decode
+//                                selections the hot set, the seed set and the best
+//                                static set served (diagnostic, counts every graph)
 
 namespace llama_expert_tier {
 
@@ -126,6 +144,11 @@ void attach_prefetch_provider(ggml_backend_sched_t sched);
 // call before the graph of a ubatch is built or reused: a graph at or below LLAMA_EXPERT_TMAX reads
 // the stores, so the lent regions are restored first
 void begin_ubatch(uint32_t n_tokens);
+
+// LLAMA_EXPERT_PROMPT_REPLAN: counts prompt graphs and, before the first smaller graph after them, swaps the hot set
+// toward the prompt's routing (synchronizes sched first). Call from the compute path only, after begin_ubatch;
+// may_trigger = false for MTP contexts: they count, but only the target's first decode graph applies the replan.
+void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigger);
 
 // drop-in replacement for ggml_mul_mat_id on MoE expert weights:
 // hot part on the GPU via the pinned store, cold part on the CPU via

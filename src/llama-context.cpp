@@ -2431,6 +2431,7 @@ decode_timing g_decode_timing;
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     llama_expert_tier::graph_guard tier_graph_guard;
     llama_expert_tier::begin_ubatch(ubatch.n_tokens);
+    llama_expert_tier::prompt_replan(sched.get(), ubatch.n_tokens, gtype != LLM_GRAPH_TYPE_DECODER_MTP);
 
     const bool tree_mode = cparams.tree_parent_ids != nullptr;
     tree_commit.ready = false;
