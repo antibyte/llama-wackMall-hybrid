@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// each invocation takes one 32-bit word (16 weights) of a 64-weight block per iteration
+#define K_PER_ITER 16
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    const uint blocks_per_row = p.ncols / QUANT_K;
+    const uint qs_idx = 2 * (tid % (QUANT_K / K_PER_ITER));
+
+    for (uint col = tid * K_PER_ITER; col < p.ncols; col += gl_WorkGroupSize.x * K_PER_ITER) {
+        // transposed so that each vec4 lines up with the bytes of a masked word
+        mat4 b[NUM_COLS];
+        float sum_b[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b_idx = (j*p.batch_stride_b + b_offset + col) / 4;
+            const vec4 b0 = vec4(data_b_v4[b_idx    ]);
+            const vec4 b1 = vec4(data_b_v4[b_idx + 1]);
+            const vec4 b2 = vec4(data_b_v4[b_idx + 2]);
+            const vec4 b3 = vec4(data_b_v4[b_idx + 3]);
+            b[j] = mat4(b0.x, b1.x, b2.x, b3.x,
+                        b0.y, b1.y, b2.y, b3.y,
+                        b0.z, b1.z, b2.z, b3.z,
+                        b0.w, b1.w, b2.w, b3.w);
+            const vec4 s = b0 + b1 + b2 + b3;
+            sum_b[j] = s.x + s.y + s.z + s.w;
+        }
+
+        const uint ib0 = a_offset + first_row * blocks_per_row + col / QUANT_K;
+
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ib = ib0 + n * blocks_per_row;
+            const uint qs = uint(data_a_packed16[ib].qs[qs_idx]) | (uint(data_a_packed16[ib].qs[qs_idx + 1]) << 16);
+            const float d = float(data_a_packed16[ib].d);
+
+            const vec4 q0 = vec4(unpack8( qs       & 0x03030303));
+            const vec4 q1 = vec4(unpack8((qs >> 2) & 0x03030303));
+            const vec4 q2 = vec4(unpack8((qs >> 4) & 0x03030303));
+            const vec4 q3 = vec4(unpack8((qs >> 6) & 0x03030303));
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                // weights are (q - 1) * d
+                const float s = dot(q0, b[j][0]) + dot(q1, b[j][1]) + dot(q2, b[j][2]) + dot(q3, b[j][3]);
+                temp[j][n] += FLOAT_TYPE((s - sum_b[j]) * d);
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

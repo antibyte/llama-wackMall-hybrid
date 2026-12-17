@@ -40,6 +40,12 @@
 
 layout (constant_id = 11) const uint ALIGNED = 0;
 
+// PAIR_B: shared memory holds two columns of B per k, so one packed f16 fma covers two output columns
+#if !defined(COOPMAT) && !defined(MUL_MAT_ID) && defined(LOAD_VEC_B) && LOAD_VEC_B == 8
+#define HAS_PAIR_B
+layout (constant_id = 12) const uint PAIR_B = 0;
+#endif
+
 #if !defined(TO_FLOAT_TYPE)
 #define TO_FLOAT_TYPE FLOAT_TYPE
 #endif
@@ -135,6 +141,37 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mm_funcs.glsl"
+
+#ifdef HAS_PAIR_B
+#define PAIR_STRIDE (2 * SHMEM_STRIDE)
+
+void load_b_pair_to_shmem(const uint pos_b, const uint row, const uint pair, const uint n0, const uint block, const uint end_k) {
+    if (ALIGNED != 0) {
+        const uint idx = pos_b + 2 * pair * p.stride_b / LOAD_VEC_B + row;
+        const uint buf_idx = pair * PAIR_STRIDE + row * LOAD_VEC_B;
+        const FLOAT_TYPEV8 b0 = FLOAT_TYPEV8(data_b[idx]);
+        const FLOAT_TYPEV8 b1 = FLOAT_TYPEV8(data_b[idx + p.stride_b / LOAD_VEC_B]);
+        [[unroll]] for (uint i = 0; i < 4; i++) {
+            buf_b[buf_idx + i    ] = FLOAT_TYPEV2(b0[0][i], b1[0][i]);
+            buf_b[buf_idx + i + 4] = FLOAT_TYPEV2(b0[1][i], b1[1][i]);
+        }
+        return;
+    }
+    const uint idx = pos_b + 2 * pair * p.stride_b + row * 2;
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        FLOAT_TYPEV2 v = FLOAT_TYPEV2(0.0f);
+        if (block + row * 2 + i < end_k) {
+            if (n0 + 2 * pair < p.N) {
+                v.x = FLOAT_TYPE(data_b_scalar[idx + i]);
+            }
+            if (n0 + 2 * pair + 1 < p.N) {
+                v.y = FLOAT_TYPE(data_b_scalar[idx + p.stride_b + i]);
+            }
+        }
+        buf_b[pair * PAIR_STRIDE + row * 2 + i] = v;
+    }
+}
+#endif
 
 void main() {
     const uint ic = gl_WorkGroupID.y;
@@ -285,6 +322,13 @@ void main() {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
+#ifdef HAS_PAIR_B
+        if (PAIR_B != 0) {
+            [[unroll]] for (uint l = 0; l < BN / 2; l += loadstride_b) {
+                load_b_pair_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN, block, end_k);
+            }
+        } else
+#endif
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
 #if !defined(MUL_MAT_ID)
             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
@@ -325,6 +369,30 @@ void main() {
                 }
             }
 
+#ifdef HAS_PAIR_B
+            if (PAIR_B != 0) {
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                    [[unroll]] for (uint cp = 0; cp < TN / 2; cp++) {
+                        const uint buf_idx = ((warp_c * WN + wsic * WSUBN + tiwc * TN) / 2 + cp) * PAIR_STRIDE + BK_STEP * i;
+                        FLOAT_TYPEV2 cache_bp[BK_STEP];
+                        [[unroll]] for (uint kk = 0; kk < BK_STEP; kk++) {
+                            cache_bp[kk] = buf_b[buf_idx + kk];
+                        }
+
+                        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                            [[unroll]] for (uint cr = 0; cr < TM; cr++) {
+                                // [WNITER][TN / 2][WMITER][TM] -> [wsic][cp][wsir][cr], one entry holds two columns
+                                const uint sums_idx = (wsic * (TN / 2) + cp) * WMITER * TM + wsir * TM + cr;
+                                [[unroll]] for (uint kk = 0; kk < BK_STEP; kk++) {
+                                    sums[sums_idx] = fma(ACC_TYPEV2(cache_a[wsir * TM + cr][kk]), ACC_TYPEV2(cache_bp[kk]), sums[sums_idx]);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+#endif
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                 #if defined(DATA_A_F32) || defined(DATA_A_F16)
@@ -442,19 +510,26 @@ void main() {
 #endif // MUL_MAT_ID
                 [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+                    ACC_TYPEV2 sum = sums[sums_idx];
+#ifdef HAS_PAIR_B
+                    if (PAIR_B != 0) {
+                        const uint pair_idx = (wsic * (TN / 2) + cc / 2) * WMITER * TM + wsir * TM + 2 * cr;
+                        sum = ACC_TYPEV2(sums[pair_idx][cc & 1], sums[pair_idx + 1][cc & 1]);
+                    }
+#endif
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sum.x);
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sum.y);
                     }
 #else
                     if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sum.x);
                     }
                     if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sum.y);
                     }
 #endif // MUL_MAT_ID
                 }
