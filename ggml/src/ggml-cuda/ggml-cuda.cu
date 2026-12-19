@@ -2057,8 +2057,12 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     size_t size = 0;
+    bool owned = true; // false: a region of another buffer (ggml_backend_cuda_buffer_alias)
 
     ~ggml_backend_cuda_buffer_context() {
+        if (!owned) {
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
         if (ggml_cuda_mem_trace_enabled()) {
             g_cuda_trace_buffers -= (int64_t) size;
@@ -2231,6 +2235,20 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     }
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// A buffer over [base, base + size) of another CUDA buffer. Freeing it leaves the memory with its owner, which
+// must outlive it. Reached through get_proc_address("ggml_backend_cuda_buffer_alias").
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_alias(ggml_backend_buffer_t parent, void * base, size_t size) {
+    GGML_ASSERT(parent != nullptr && ggml_backend_buffer_is_cuda(parent));
+    ggml_backend_cuda_buffer_context * parent_ctx = (ggml_backend_cuda_buffer_context *) parent->context;
+    GGML_ASSERT((char *) base >= (char *) parent_ctx->dev_ptr &&
+            (char *) base + size <= (char *) parent_ctx->dev_ptr + parent->size);
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(parent_ctx->device, base);
+    ctx->owned = false;
+
+    return ggml_backend_buffer_init(parent->buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -8491,6 +8509,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_alias") == 0) {
+        return (void *)ggml_backend_cuda_buffer_alias;
     }
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;

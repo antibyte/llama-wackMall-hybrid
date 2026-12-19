@@ -359,6 +359,15 @@ extern "C" {
     // the usual way instead of disabling prefetch. The copies keep their compute-buffer memory (no slot 0 binding).
     GGML_API void                 ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, bool borrow_only);
 
+    // Compute memory from the caller (ggml_gallocr_set_borrow), e.g. weights that no op of a wide graph reads.
+    GGML_API void                 ggml_backend_sched_set_compute_provider(ggml_backend_sched_t sched,
+            ggml_gallocr_borrow_get_t get, ggml_gallocr_borrow_put_t put, void * user);
+    // Synchronizes, then frees the borrowed compute buffers, or all of them: the next graph allocates again.
+    // The caller must not compute an allocated graph afterwards (see ggml_backend_sched_get_alloc_generation).
+    GGML_API bool                 ggml_backend_sched_compute_release(ggml_backend_sched_t sched, bool borrowed_only);
+    // Changes whenever a compute buffer is allocated again or freed: graphs allocated before have moved.
+    GGML_API uint64_t             ggml_backend_sched_get_alloc_generation(ggml_backend_sched_t sched);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

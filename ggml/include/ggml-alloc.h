@@ -74,6 +74,16 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 // changes whenever a buffer is allocated again or freed: tensors placed before have moved
 GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
 
+// Compute memory from the caller instead of an own buffer, e.g. device memory that no op of the graph reads.
+// get: a buffer of at least size bytes of this type, or NULL (the allocator then allocates its own).
+// put: the allocator no longer uses the buffer.
+typedef ggml_backend_buffer_t (*ggml_gallocr_borrow_get_t)(void * user, ggml_backend_buffer_type_t buft, size_t size);
+typedef void (*ggml_gallocr_borrow_put_t)(void * user, ggml_backend_buffer_t buffer);
+GGML_API void ggml_gallocr_set_borrow(ggml_gallocr_t galloc, ggml_gallocr_borrow_get_t get, ggml_gallocr_borrow_put_t put, void * user);
+
+// Frees the borrowed buffers, or all buffers: the next reserve allocates them again. True if one was freed.
+GGML_API bool ggml_gallocr_release(ggml_gallocr_t galloc, bool borrowed_only);
+
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
 // Utils

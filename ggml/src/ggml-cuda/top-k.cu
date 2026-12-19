@@ -291,13 +291,46 @@ static int next_power_of_2(int x) {
 // ggml_top_k allows). No temporary memory, where the argsort fallback needs pool buffers that grow with the row
 // count (QSA scores of a 64k-context prefill ran the device out of memory).
 // GGML_CUDA_TOPK_RADIX: 1 (default) on, 0 uses the argsort fallback.
+// GGML_CUDA_TOPK_RADIX_ORDERED: 1 (default) compacts in a fixed order (by thread, then by column), so equal inputs give
+// equal outputs; 0 compacts with atomic counters, where the order (and the choice among keys equal to the threshold)
+// changes from run to run.
+// A consumer that gathers rows by these indices (QSA gather) then sums in another order each time.
 static __device__ __forceinline__ unsigned int top_k_radix_key(const float v) {
     const unsigned int u = __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u); // larger float -> larger key
 }
 
+// Exclusive prefix sum of v over the block's threads in thread order: a shuffle scan inside each warp and the warp
+// totals in s_warp (NT/32 entries). All threads of the block must call it.
 template <int NT>
-static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const int ncols, const int k) {
+static __device__ __forceinline__ int top_k_block_scan(const int v, int * s_warp) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int inc = v;
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xFFFFFFFFu, inc, d);
+        if (lane >= d) {
+            inc += up;
+        }
+    }
+    if (lane == 31) {
+        s_warp[warp] = inc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int w = 0; w < NT / 32; ++w) {
+            const int t = s_warp[w];
+            s_warp[w] = acc;
+            acc += t;
+        }
+    }
+    __syncthreads();
+    return s_warp[warp] + inc - v;
+}
+
+template <int NT>
+static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const int ncols, const int k, const bool ordered) {
     const int     tid = threadIdx.x;
     const float * x   = src + (int64_t) blockIdx.x * ncols;
     int         * out = dst + (int64_t) blockIdx.x * k;
@@ -308,6 +341,13 @@ static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const i
     __shared__ int          s_need; // elements equal to the threshold that are still to take
     __shared__ int          s_gt;
     __shared__ int          s_eq;
+    __shared__ int          s_w_gt[NT / 32]; // ordered: scan of the keys above the threshold
+    __shared__ int          s_w_eq[NT / 32]; // ordered: scan of the keys equal to it
+
+    // ordered: thread t owns the columns t, t + NT, ... and counts them in the last pass
+    int          c_gt  = 0; // own keys above the threshold's bucket of the last pass
+    unsigned int c_in  = 0; // own keys in that bucket
+    unsigned int c_low = 0; // the low bytes of the first four of them
 
     if (tid == 0) {
         s_prefix = 0;
@@ -323,10 +363,19 @@ static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const i
         __syncthreads();
         const unsigned int prefix = s_prefix;
         const unsigned int mask   = s_mask;
+        const bool         count  = ordered && shift == 0;
         for (int i = tid; i < ncols; i += NT) {
             const unsigned int key = top_k_radix_key(x[i]);
             if ((key & mask) == prefix) {
                 atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+                if (count) {
+                    if (c_in < 4) {
+                        c_low |= (key & 0xFFu) << (8 * c_in);
+                    }
+                    c_in++;
+                }
+            } else if (count && (key & mask) > prefix) {
+                c_gt++;
             }
         }
         __syncthreads();
@@ -356,6 +405,46 @@ static __global__ void top_k_f32_i32_radix(const float * src, int * dst, const i
     const unsigned int thr  = s_prefix;
     const int          need = s_need;      // taken from the keys equal to thr
     const int          n_gt = k - need;    // keys above thr, all taken
+
+    if (ordered) {
+        // The output order is by thread, then by column. Of the keys equal to thr the first ones in that order are taken.
+        int c_eq = 0;
+        if (c_in <= 4) {
+            const unsigned int b = thr & 0xFFu;
+            for (unsigned int j = 0; j < c_in; ++j) {
+                const unsigned int low = (c_low >> (8 * j)) & 0xFFu;
+                c_gt += low > b;
+                c_eq += low == b;
+            }
+        } else {
+            // many keys next to the threshold (equal scores): look at the own columns again
+            for (int i = tid; i < ncols; i += NT) {
+                const unsigned int key = top_k_radix_key(x[i]);
+                if ((key & 0xFFFFFF00u) == (thr & 0xFFFFFF00u)) {
+                    c_gt += key > thr;
+                    c_eq += key == thr;
+                }
+            }
+        }
+        const int gt_before = top_k_block_scan<NT>(c_gt, s_w_gt);
+        const int eq_before = top_k_block_scan<NT>(c_eq, s_w_eq);
+        int take = max(0, min(c_eq, need - eq_before));
+        int o    = gt_before + min(eq_before, need);
+        if (c_gt + take == 0) {
+            return;
+        }
+        for (int i = tid; i < ncols; i += NT) {
+            const unsigned int key = top_k_radix_key(x[i]);
+            if (key > thr) {
+                out[o++] = i;
+            } else if (key == thr && take > 0) {
+                out[o++] = i;
+                take--;
+            }
+        }
+        return;
+    }
+
     for (int i = tid; i < ncols; i += NT) {
         const unsigned int key = top_k_radix_key(x[i]);
         if (key > thr) {
@@ -378,8 +467,12 @@ static bool top_k_f32_i32_cuda_radix(const float * src, int * dst, const int64_t
     if (!enabled || ncols <= 1024 || k > ncols || ncols > INT_MAX || nrows > INT_MAX) {
         return false;
     }
+    static const bool ordered = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_RADIX_ORDERED");
+        return !(e && e[0] == '0');
+    }();
     constexpr int NT = 512;
-    top_k_f32_i32_radix<NT><<<(unsigned int) nrows, NT, 0, stream>>>(src, dst, (int) ncols, (int) k);
+    top_k_f32_i32_radix<NT><<<(unsigned int) nrows, NT, 0, stream>>>(src, dst, (int) ncols, (int) k, ordered);
     return true;
 }
 

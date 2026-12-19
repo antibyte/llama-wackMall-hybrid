@@ -76,6 +76,14 @@ struct llama_model;
 //                               tier; the stores are restored from the published LUT before
 //                               the next graph at or below LLAMA_EXPERT_TMAX, and before any
 //                               tier write into them (default 0)
+//   LLAMA_EXPERT_LEND_COMPUTE - 1: with LLAMA_EXPERT_LEND_PARTIAL on a backend with buffer
+//                               aliases (CUDA), a graph above LLAMA_EXPERT_TMAX takes its
+//                               compute buffer from the stores when an own one does not fit;
+//                               the tier is then fitted without the reserved compute buffers
+//                               and holds more slots. The stores written that way are restored
+//                               like the lent prefetch regions (default 0)
+//   LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB - free device memory an own compute buffer must leave;
+//                                        below it the stores lend (default 64)
 //   LLAMA_EXPERT_LEND_RESTORE_STAGED - 1: restore lent regions through two pinned staging
 //                                      buffers on their own stream (default 0: one blocking
 //                                      copy per expert slice)
@@ -103,10 +111,18 @@ struct llama_model;
 //                                experts' host pages at once (WILLNEED); 2: also page
 //                                out the promoted experts' host pages (MADV_PAGEOUT)
 //   LLAMA_EXPERT_PROMPT_REPLAN_TRACE - 1: log per request which share of the decode
-//                                selections the hot set, the seed set and the best
-//                                static set served (diagnostic, counts every graph)
+//                                selections the hot sets of their time, the final hot
+//                                set, the seed set and the best static set served
+//                                (diagnostic)
 
 namespace llama_expert_tier {
+
+// LLAMA_EXPERT_LEND_COMPUTE: the hot stores lend their memory to the compute buffers of graphs above
+// LLAMA_EXPERT_TMAX. A context then drops its reserved compute buffers before the tier is fitted.
+bool lend_compute_requested();
+
+// the graph this scheduler is about to run writes its compute buffer
+void note_compute(ggml_backend_sched_t sched);
 
 // Mutable tier tensors and count buffers are process-wide and shared by target
 // and MTP draft contexts. Hold this guard from graph construction through the

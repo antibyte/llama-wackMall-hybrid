@@ -91,6 +91,7 @@ struct layer_tier {
     std::vector<uint64_t> observed;   // [n_expert], observations from this process only
     std::vector<int32_t> dwell;       // [n_slots]
     std::vector<uint32_t> prompt_counts; // [n_expert], prompt selections harvested by update() (replan + stats)
+    std::vector<uint32_t> trace_seen; // replan trace: counts already compared with a hot set
     std::vector<uint8_t>  seed_resident; // [n_expert], fixed residents before the first replan (trace)
     llama_expert_cache::state warm_cache;
     llama_expert_cache::second_hit_admission warm_admission;
@@ -204,9 +205,27 @@ struct lend_region {
     int    slot = -1; // scheduler slot holding it, -1 = free
     ggml_backend_sched_t sched = nullptr; // scheduler holding it
     bool   excluded = false; // a store inside is read by graphs above LLAMA_EXPERT_TMAX: never lent
+    int    run  = -1; // regions of one run are adjacent in memory (and in g_lend): a lend may span several
+    ggml_backend_buffer_t compute = nullptr; // compute buffer holding it (LLAMA_EXPERT_LEND_COMPUTE)
+    bool   dirty = false; // overwritten by a compute buffer, restore pending
     std::vector<std::pair<store *, const ggml_tensor *>> stores; // store, host weight
 };
 static std::vector<lend_region> g_lend;
+static int g_lend_run_next = 0;
+
+// LLAMA_EXPERT_LEND_COMPUTE=1 (default 0, needs LLAMA_EXPERT_LEND_PARTIAL): the compute buffer of a graph above
+// LLAMA_EXPERT_TMAX lies in store memory when it does not fit the free device memory, and the stores are written
+// back before the next graph that reads them. The tier is then fitted without the prefill's compute buffer and
+// holds more slots. LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB (default 64): free memory an own buffer must leave.
+struct compute_lend {
+    ggml_backend_buffer_t alias = nullptr; // buffer over the lent run
+    ggml_backend_sched_t  sched = nullptr;
+    bool written = false; // a graph ran on it
+};
+static std::vector<compute_lend> g_compute_lends;
+typedef ggml_backend_buffer_t (*buffer_alias_fn)(ggml_backend_buffer_t parent, void * base, size_t size);
+static buffer_alias_fn g_buffer_alias = nullptr;
+static uint64_t g_compute_lend_count = 0;
 static ggml_backend_buffer_t g_buf_gpu = nullptr;
 static uint64_t g_lend_restores = 0;
 static double   g_lend_restore_ms = 0.0;
@@ -221,6 +240,14 @@ static bool lend_partial_requested() {
     static const bool v = [] {
         const char * e = getenv("LLAMA_EXPERT_LEND_PARTIAL");
         return e && atoi(e) != 0;
+    }();
+    return v;
+}
+
+bool lend_compute_requested() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_EXPERT_LEND_COMPUTE");
+        return e && atoi(e) != 0 && lend_partial_requested();
     }();
     return v;
 }
@@ -1336,8 +1363,8 @@ static void dump_stats() {
         if (f) {
             fprintf(f, "expert_tier: repins %llu\n", (unsigned long long) g_repins);
             if (!g_lend.empty()) {
-                fprintf(f, "expert_tier: %zu lent regions, %llu restores, %.1f ms\n", g_lend.size(),
-                        (unsigned long long) g_lend_restores, g_lend_restore_ms);
+                fprintf(f, "expert_tier: %zu lent regions, %llu restores, %.1f ms, %llu compute buffers\n", g_lend.size(),
+                        (unsigned long long) g_lend_restores, g_lend_restore_ms, (unsigned long long) g_compute_lend_count);
             }
             fprintf(f, "expert_tier: warm_admissions %llu warm_evictions %llu warm_to_fixed %llu h2d_copies %llu h2d_bytes %llu h2d_ms %.3f\n",
                     (unsigned long long) g_warm_promotions, (unsigned long long) g_warm_evictions,
@@ -1821,6 +1848,7 @@ static void build_lend_regions() {
             }
         }
         if (alone) {
+            r.run = g_lend_run_next++;
             g_lend.push_back(r);
         }
     }
@@ -1953,12 +1981,8 @@ struct restore_writer {
     }
 };
 
-// copies the host weights (and the identity LUT of a full store) back over a returned region
-static void restore_lend_region(lend_region & r) {
-    const auto t0 = std::chrono::steady_clock::now();
-    restore_writer out;
-    out.staged = lend_restore_staged_requested() &&
-            restore_stager_ready(r.buf ? r.buf : (r.stores.empty() ? nullptr : r.stores[0].first->w_hot->buffer));
+// queues the host weights (and the identity LUT of a full store) of a returned region
+static void restore_lend_region_writes(lend_region & r, restore_writer & out) {
     static std::vector<char> zeros;
     for (auto & [s, w] : r.stores) {
         const int64_t n_expert = w->ne[2];
@@ -1990,6 +2014,22 @@ static void restore_lend_region(lend_region & r) {
             out.write(s->lut, L->lut_host.data(), 0, n_expert*sizeof(int32_t));
         }
     }
+    r.dirty = false;
+}
+
+// copies the host weights back over returned regions, with one flush for all of them
+static void restore_lend_regions(const std::vector<lend_region *> & rs) {
+    if (rs.empty()) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    lend_region & r0 = *rs[0];
+    restore_writer out;
+    out.staged = lend_restore_staged_requested() &&
+            restore_stager_ready(r0.buf ? r0.buf : (r0.stores.empty() ? nullptr : r0.stores[0].first->w_hot->buffer));
+    for (lend_region * r : rs) {
+        restore_lend_region_writes(*r, out);
+    }
     out.finish();
     g_lend_restores++;
     g_lend_restore_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2001,6 +2041,30 @@ static void clear_prompt_counts() {
             memset(L.sd->counts->data, 0, ((size_t) L.n_expert + 1)*sizeof(int32_t));
         }
         std::fill(L.prompt_counts.begin(), L.prompt_counts.end(), 0u);
+        std::fill(L.trace_seen.begin(), L.trace_seen.end(), 0u);
+    }
+}
+
+// replan trace: the selections counted since the last call, and how many of them the hot set of that time served
+static uint64_t g_trace_served = 0;
+static uint64_t g_trace_total  = 0;
+static void trace_account() {
+    if (!g_replan_trace) {
+        return;
+    }
+    for (auto & L : g_layers) {
+        if (L.warm_enabled || L.ws.empty() || !L.sd || !L.sd->counts || !L.sd->counts->data || L.sd->full) {
+            continue;
+        }
+        const int32_t * c = (const int32_t *) L.sd->counts->data;
+        L.trace_seen.resize(L.n_expert, 0);
+        for (int e = 0; e < L.n_expert; ++e) {
+            const uint32_t n = (uint32_t) std::max<int32_t>(0, c[e]);
+            const uint32_t d = n > L.trace_seen[e] ? n - L.trace_seen[e] : 0;
+            g_trace_total  += d;
+            g_trace_served += L.lut_host[e] != L.sentinel ? d : 0;
+            L.trace_seen[e] = n;
+        }
     }
 }
 
@@ -2115,8 +2179,10 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
 }
 
 // LLAMA_EXPERT_PROMPT_REPLAN_TRACE: share of the decode selections (counted from the replan point to the request end)
-// that the hot set, the seed set and the best static set of the same size would have served
+// that the hot sets of their time served, and that the final hot set, the seed set and the best static set of the same
+// size would have served
 static void trace_decode_coverage() {
+    trace_account();
     uint64_t total = 0, hot = 0, seed = 0, best = 0;
     std::vector<uint32_t> sorted;
     for (auto & L : g_layers) {
@@ -2140,9 +2206,11 @@ static void trace_decode_coverage() {
         }
     }
     if (total > 0) {
-        TIER_LOG("expert_tier: decode coverage over %llu selections: hot set %.1f%%, seed set %.1f%%, best static set %.1f%%\n",
-                (unsigned long long) total, 100.0*hot/total, 100.0*seed/total, 100.0*best/total);
+        TIER_LOG("expert_tier: decode coverage over %llu selections: served %.1f%%, final hot set %.1f%%, seed set %.1f%%, best static set %.1f%%\n",
+                (unsigned long long) total, g_trace_total > 0 ? 100.0*g_trace_served/g_trace_total : 0.0, 100.0*hot/total, 100.0*seed/total, 100.0*best/total);
     }
+    g_trace_served = 0;
+    g_trace_total  = 0;
 }
 
 void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigger) {
@@ -2230,7 +2298,7 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
 
 // Runs of adjacent partial stores, each cut once it holds a prefetch slot (the largest host expert weight). A run
 // ends at memory of a full store and never splits a store, so a restore writes only inside its own region.
-static void build_partial_lend_regions(size_t slot_size) {
+static void build_partial_lend_regions(size_t slot_size, bool per_store) {
     std::unordered_map<const ggml_tensor *, std::pair<store *, const ggml_tensor *>> owner;
     for (auto & [w, s] : g_stores) {
         owner[s.w_hot] = {&s, w};
@@ -2248,15 +2316,20 @@ static void build_partial_lend_regions(size_t slot_size) {
 
     const size_t n_before = g_lend.size();
     lend_region r;
+    int run = g_lend_run_next++;
+    ggml_backend_buffer_t run_buf = nullptr;
     std::map<const store *, int> n_seen; // tensors of each store inside the run (w_hot and lut)
     for (const item & it : items) {
-        if (!it.s || it.s->full || (r.buf && it.buf != r.buf)) {
+        if (!it.s || it.s->full || (run_buf && it.buf != run_buf)) {
             r = lend_region();
             n_seen.clear();
+            run = g_lend_run_next++;
+            run_buf = nullptr;
             if (!it.s || it.s->full) {
                 continue;
             }
         }
+        run_buf = it.buf;
         if (n_seen[it.s]++ == 0) {
             r.stores.push_back({it.s, it.w});
         }
@@ -2267,7 +2340,9 @@ static void build_partial_lend_regions(size_t slot_size) {
         for (const auto & [s, n] : n_seen) {
             whole = whole && n == 2;
         }
-        if (whole && r.size >= slot_size) {
+        // one region per store: a lend then spans as many adjacent regions as it needs
+        if (whole && (per_store || r.size >= slot_size)) {
+            r.run = run;
             g_lend.push_back(r);
             r = lend_region();
             n_seen.clear();
@@ -2277,21 +2352,56 @@ static void build_partial_lend_regions(size_t slot_size) {
     for (size_t i = n_before; i < g_lend.size(); ++i) {
         lent += g_lend[i].size;
     }
-    TIER_LOG("%s: %zu regions of partial stores lend %.2f MiB to the prefill expert prefetch (slot %.2f MiB)\n",
-            __func__, g_lend.size() - n_before, lent/(1024.0*1024.0), slot_size/(1024.0*1024.0));
+    TIER_LOG("%s: %zu regions of partial stores lend %.2f MiB to the prefill expert prefetch (slot %.2f MiB)%s\n",
+            __func__, g_lend.size() - n_before, lent/(1024.0*1024.0), slot_size/(1024.0*1024.0),
+            per_store ? " and to wide compute buffers" : "");
 }
 
-static bool lend_get(void * user, int slot, size_t size, ggml_backend_buffer_t * buffer, void ** base) {
-    for (auto & r : g_lend) {
-        if (r.slot < 0 && !r.excluded && r.size >= size) {
-            r.slot  = slot;
-            r.sched = (ggml_backend_sched_t) user;
-            *buffer = r.buf;
-            *base   = r.base;
-            return true;
+// a run of adjacent free regions that spans at least size bytes: the first one, or from_back the last one
+static bool find_free_run(size_t size, bool from_back, size_t & first, size_t & last) {
+    const auto is_free = [](const lend_region & r) {
+        return r.slot < 0 && r.compute == nullptr && !r.excluded;
+    };
+    const auto span = [](size_t a, size_t b) {
+        return (size_t) (g_lend[b].base + g_lend[b].size - g_lend[a].base);
+    };
+    const size_t n = g_lend.size();
+    if (!from_back) {
+        for (size_t a = 0; a < n; ++a) {
+            for (size_t b = a; b < n && is_free(g_lend[b]) && g_lend[b].run == g_lend[a].run; ++b) {
+                if (span(a, b) >= size) {
+                    first = a;
+                    last  = b;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    for (size_t b = n; b-- > 0;) {
+        for (size_t a = b + 1; a-- > 0 && is_free(g_lend[a]) && g_lend[a].run == g_lend[b].run;) {
+            if (span(a, b) >= size) {
+                first = a;
+                last  = b;
+                return true;
+            }
         }
     }
     return false;
+}
+
+static bool lend_get(void * user, int slot, size_t size, ggml_backend_buffer_t * buffer, void ** base) {
+    size_t first = 0, last = 0;
+    if (!find_free_run(size, false, first, last)) {
+        return false;
+    }
+    for (size_t i = first; i <= last; ++i) {
+        g_lend[i].slot  = slot;
+        g_lend[i].sched = (ggml_backend_sched_t) user;
+    }
+    *buffer = g_lend[first].buf;
+    *base   = g_lend[first].base;
+    return true;
 }
 
 // LLAMA_EXPERT_LEND_VERIFY=1 (debug, default 0): reads a returned region back before and after its restore and
@@ -2338,27 +2448,140 @@ static size_t lend_region_mismatches(const lend_region & r, size_t & n_slots_che
     return n_bad;
 }
 
-static void lend_put(void * user, int slot, bool written) {
+static bool lend_verify_requested() {
     static const bool verify = getenv("LLAMA_EXPERT_LEND_VERIFY") && atoi(getenv("LLAMA_EXPERT_LEND_VERIFY")) != 0;
+    return verify;
+}
+
+// restores regions that were written while lent; what: "a lent region" or the lender for the log
+static void restore_returned_regions(const std::vector<lend_region *> & rs, const char * what) {
+    if (rs.empty()) {
+        return;
+    }
+    const bool verify = lend_verify_requested();
+    size_t size = 0, n_stores = 0, n_checked = 0, n_bad_before = 0, n_bad = 0;
+    for (lend_region * r : rs) {
+        size_t n = 0;
+        size     += r->size;
+        n_stores += r->stores.size();
+        n_bad_before += verify ? lend_region_mismatches(*r, n) : 0;
+    }
+    const double ms0 = g_lend_restore_ms;
+    restore_lend_regions(rs);
+    if (rs[0]->il < 0 && g_lend_restores <= 8) {
+        TIER_LOG("expert_tier: restored %s of %.2f MiB in %.1f ms\n", what, size/(1024.0*1024.0), g_lend_restore_ms - ms0);
+    }
+    if (verify) {
+        for (lend_region * r : rs) {
+            size_t n = 0;
+            n_bad     += lend_region_mismatches(*r, n);
+            n_checked += n;
+        }
+        TIER_LOG("expert_tier: verify %s of %.2f MiB: %zu stores, %zu slots, %zu mismatches before the restore, %zu after\n",
+                what, size/(1024.0*1024.0), n_stores, n_checked, n_bad_before, n_bad);
+    }
+}
+
+static void lend_put(void * user, int slot, bool written) {
+    std::vector<lend_region *> rs;
     for (auto & r : g_lend) {
         if (r.slot == slot && r.sched == (ggml_backend_sched_t) user) {
-            if (written) {
-                size_t n_checked = 0;
-                const size_t n_bad_before = verify ? lend_region_mismatches(r, n_checked) : 0;
-                const double ms0 = g_lend_restore_ms;
-                restore_lend_region(r);
-                if (r.il < 0 && g_lend_restores <= 8) {
-                    TIER_LOG("expert_tier: restored a lent region of %.2f MiB in %.1f ms\n",
-                            r.size/(1024.0*1024.0), g_lend_restore_ms - ms0);
-                }
-                if (verify) {
-                    const size_t n_bad = lend_region_mismatches(r, n_checked);
-                    TIER_LOG("expert_tier: verify lent region of %.2f MiB: %zu stores, %zu slots, %zu mismatches before the restore, %zu after\n",
-                            r.size/(1024.0*1024.0), r.stores.size(), n_checked, n_bad_before, n_bad);
-                }
+            rs.push_back(&r);
+        }
+    }
+    if (written) {
+        restore_returned_regions(rs, "a lent region");
+    }
+    for (lend_region * r : rs) {
+        r->slot  = -1;
+        r->sched = nullptr;
+    }
+}
+
+// the compute buffer of a wide graph: store memory when an own buffer does not fit the free device memory
+static ggml_backend_buffer_t compute_get(void * user, ggml_backend_buffer_type_t buft, size_t size) {
+    if (!g_buffer_alias || !g_build_wide || !g_buf_gpu || buft != ggml_backend_buffer_get_type(g_buf_gpu)) {
+        return nullptr;
+    }
+    static const size_t keep = [] {
+        const char * e = getenv("LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB");
+        return (size_t) (e ? std::max(atoi(e), 0) : 64) << 20;
+    }();
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_dev_memory(ggml_backend_buft_get_device(buft), &free_vram, &total_vram);
+    if (free_vram >= size + keep) {
+        // small wide graphs (draft verify batches) keep an own buffer and cost no restore
+        return nullptr;
+    }
+    size_t first = 0, last = 0;
+    if (!find_free_run(size, true, first, last)) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            TIER_LOG("expert_tier: no free run of stores of %.2f MiB for a compute buffer (%.2f MiB of device memory free)\n",
+                    size/(1024.0*1024.0), free_vram/(1024.0*1024.0));
+        }
+        return nullptr;
+    }
+    char * base = g_lend[first].base;
+    const size_t span = (size_t) (g_lend[last].base + g_lend[last].size - base);
+    ggml_backend_buffer_t alias = g_buffer_alias(g_lend[first].buf, base, span);
+    if (!alias) {
+        return nullptr;
+    }
+    for (size_t i = first; i <= last; ++i) {
+        g_lend[i].compute = alias;
+    }
+    g_compute_lends.push_back({alias, (ggml_backend_sched_t) user, false});
+    if (g_compute_lend_count++ < 4) {
+        TIER_LOG("expert_tier: %zu stores lend %.2f MiB to a compute buffer of %.2f MiB (%.2f MiB of device memory free)\n",
+                last - first + 1, span/(1024.0*1024.0), size/(1024.0*1024.0), free_vram/(1024.0*1024.0));
+    }
+    return alias;
+}
+
+static void compute_put(void * user, ggml_backend_buffer_t buffer) {
+    (void) user;
+    for (size_t i = 0; i < g_compute_lends.size(); ++i) {
+        if (g_compute_lends[i].alias != buffer) {
+            continue;
+        }
+        for (auto & r : g_lend) {
+            if (r.compute == buffer) {
+                r.compute = nullptr;
+                r.dirty   = r.dirty || g_compute_lends[i].written;
             }
-            r.slot  = -1;
-            r.sched = nullptr;
+        }
+        g_compute_lends.erase(g_compute_lends.begin() + (ptrdiff_t) i);
+        break;
+    }
+    ggml_backend_buffer_free(buffer);
+}
+
+// the schedulers synchronize and return their compute regions
+static void reclaim_lent_compute() {
+    while (!g_compute_lends.empty()) {
+        const size_t n = g_compute_lends.size();
+        ggml_backend_sched_compute_release(g_compute_lends.back().sched, true);
+        GGML_ASSERT(g_compute_lends.size() < n);
+    }
+}
+
+// stores a compute buffer overwrote and nobody holds now: restored before a graph reads or a write changes them
+static void restore_dirty_regions() {
+    std::vector<lend_region *> rs;
+    for (auto & r : g_lend) {
+        if (r.dirty && r.compute == nullptr && r.slot < 0) {
+            rs.push_back(&r);
+        }
+    }
+    restore_returned_regions(rs, "the stores lent to a compute buffer");
+}
+
+void note_compute(ggml_backend_sched_t sched) {
+    for (auto & l : g_compute_lends) {
+        if (l.sched == sched) {
+            l.written = true;
         }
     }
 }
@@ -2376,9 +2599,11 @@ static void reclaim_before_store_write() {
     for (const auto & r : g_lend) {
         if (r.slot >= 0) {
             reclaim_lent_regions();
-            return;
+            break;
         }
     }
+    reclaim_lent_compute();
+    restore_dirty_regions();
 }
 
 // warm slots: copies still in flight from the last decode land and publish before a store is lent, so nothing
@@ -2424,6 +2649,18 @@ static void note_store_read(const store & s) {
                     ggml_backend_sched_prefetch_release(r.sched);
                 }
                 r.excluded = true;
+                if (r.compute) {
+                    // the graph being built is not allocated yet: its compute buffer is placed again, elsewhere
+                    for (const auto & l : g_compute_lends) {
+                        if (l.alias == r.compute) {
+                            ggml_backend_sched_compute_release(l.sched, true);
+                            break;
+                        }
+                    }
+                }
+                if (r.dirty && r.compute == nullptr && r.slot < 0) {
+                    restore_lend_regions({&r});
+                }
                 TIER_LOG("expert_tier: layer %d is read by graphs above LLAMA_EXPERT_TMAX, its region is not lent\n", s.il);
                 break;
             }
@@ -2444,6 +2681,8 @@ void begin_ubatch(uint32_t n_tokens) {
     g_build_wide = wide;
     if (!g_build_wide) {
         reclaim_lent_regions();
+        reclaim_lent_compute();
+        restore_dirty_regions();
     }
 }
 
@@ -2455,6 +2694,9 @@ void attach_prefetch_provider(ggml_backend_sched_t sched) {
         // the regions appear once the tier is fitted, after the compute buffers are reserved
         ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, sched);
         ggml_backend_sched_set_prefetch_borrow_only(sched, true);
+        if (lend_compute_requested()) {
+            ggml_backend_sched_set_compute_provider(sched, compute_get, compute_put, sched);
+        }
     } else if (!g_lend.empty()) {
         ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, sched);
     }
@@ -3435,7 +3677,14 @@ void init(const llama_model & model) {
                     }
                 }
             }
-            build_partial_lend_regions(slot_size);
+            if (lend_compute_requested()) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                g_buffer_alias = reg ? (buffer_alias_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_buffer_alias") : nullptr;
+                if (!g_buffer_alias) {
+                    TIER_LOG("%s: LLAMA_EXPERT_LEND_COMPUTE needs a backend with buffer aliases (CUDA)\n", __func__);
+                }
+            }
+            build_partial_lend_regions(slot_size, g_buffer_alias != nullptr);
         }
     }
     if (lend_restore_staged_requested() && !g_lend.empty()) {

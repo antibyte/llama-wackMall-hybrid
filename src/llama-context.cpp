@@ -1341,6 +1341,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    // the graph results below are new node memory: the device graphs keyed by the old one would only sit on VRAM
+    evict_backend_graphs();
     // the expert prefetch slots beyond slot 0 take post-graph free memory; give it back
     // before the worst-case graph is reserved again (a sampler change can trigger this mid-decode)
     if (sched) {
@@ -2244,12 +2246,63 @@ void llama_context::set_warmup(bool value) {
     //sched_need_reserve = true;
 }
 
+// LLAMA_SAMPLER_CHANGE_RESERVE: 0 (default) a backend sampler that is set, replaced or removed only resets the cached
+// graphs, which rebuild with the new chain; the scheduler and its buffers stay and the allocator adapts when a graph
+// needs more. 1 reserves the worst-case graphs again on every change. A server removes the sampler when a request
+// ends, sets one for the next and restores it after a partly accepted draft: each was a reserve (Qwen4: 335 ms and
+// the 656 MiB prefill buffer) that also left the device graphs of the old node memory behind until their idle sweep.
+static bool sampler_change_reserve() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_SAMPLER_CHANGE_RESERVE");
+        return v && atoi(v) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_BACKEND_GRAPH_EVICT: 1 (default) a reserve drops the device graphs (CUDA graphs) of the node memory it
+// replaces, and a compute buffer that does not fit is tried once more after dropping them; 0 leaves both to the
+// idle sweep of the backend (10 s), which a busy server does not reach between two requests.
+static bool backend_graph_evict() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_BACKEND_GRAPH_EVICT");
+        return !(v && atoi(v) == 0);
+    }();
+    return on;
+}
+
+bool llama_context::evict_backend_graphs() {
+    bool any = false;
+#ifdef GGML_USE_CUDA
+    if (sched && backend_graph_evict()) {
+        synchronize();
+        for (ggml_backend_t backend : backend_ptrs) {
+            if (ggml_backend_is_cuda(backend)) {
+                ggml_backend_cuda_evict_graphs(backend);
+                any = true;
+            }
+        }
+    }
+#endif
+    return any;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+
+    // the graphs change with the chain: reserve them again or only keep the cached ones from being reused (they hold
+    // the old sampler's tensors, and a later sampler may get the same address)
+    const auto graphs_changed = [this]() {
+        if (sampler_change_reserve() || sched_need_reserve || !gf_res_prev) {
+            sched_need_reserve = true;
+            return;
+        }
+        synchronize();
+        reset_graph_results();
+    };
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
@@ -2258,7 +2311,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             warned = true;
         }
         if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+            graphs_changed();
         }
         sampling.samplers.erase(seq_id);
         return false;
@@ -2277,7 +2330,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        graphs_changed();
 
         return true;
     }
@@ -2286,7 +2339,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
         if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+            graphs_changed();
         }
 
         sampling.samplers.erase(seq_id);
@@ -2296,7 +2349,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     sampling.samplers.erase(seq_id);
 
-    sched_need_reserve = true;
+    graphs_changed();
 
     return true;
 }
@@ -2480,7 +2533,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     g_decode_timing.mark(decode_timing::UBATCH);
     bool reuse = !graph_reuse_disable && res->can_reuse(gparams);
-    if (reuse && gf_res_active != res) {
+    // a released compute buffer (LLAMA_EXPERT_LEND_COMPUTE) leaves the active graph without its allocation
+    const bool moved = gf_res_active == res && ggml_backend_sched_get_alloc_generation(sched.get()) != gf_alloc_generation;
+    if (reuse && (gf_res_active != res || moved)) {
         // another graph ran since: replay this one's kept split and allocation if the buffers have not moved
         reuse = small && ggml_backend_sched_plan_use(sched.get(), gf);
         g_decode_timing.mark(decode_timing::PLAN_USE);
@@ -2531,7 +2586,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         res->set_dflash_inject_built(dflash != nullptr && dflash->last_inject_built());
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        bool allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (!allocated && evict_backend_graphs()) {
+            // the device graphs of other shapes held the memory: build again (the split rewired this graph) and retry
+            LLAMA_LOG_WARN("%s: failed to allocate graph, retrying without the cached device graphs\n", __func__);
+            ggml_backend_sched_plan_forget(sched.get(), gf);
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            gf = model.build_graph(gparams);
+            if (gf) {
+                res->set_dflash_inject_built(dflash != nullptr && dflash->last_inject_built());
+                allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+            }
+        }
+        if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -2546,6 +2614,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     gf_res_active = res;
+    gf_alloc_generation = ggml_backend_sched_get_alloc_generation(sched.get());
 
     // set the input data for the input tensors
     {
@@ -2559,6 +2628,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    llama_expert_tier::note_compute(sched.get());
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     g_decode_timing.mark(decode_timing::COMPUTE);
     if (dflash != nullptr) {
@@ -5087,6 +5157,10 @@ llama_context * llama_init_from_model(
         }
         auto * ctx = new llama_context(*model, params);
         if (!model->hparams.no_alloc) {
+            if (llama_expert_tier::lend_compute_requested() && ctx->get_sched()) {
+                // the tier is fitted without the reserved compute buffers; the first graph allocates its own again
+                ggml_backend_sched_compute_release(ctx->get_sched(), false);
+            }
             llama_expert_tier::init(*model);
         }
         return ctx;

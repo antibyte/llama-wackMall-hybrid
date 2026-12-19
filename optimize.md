@@ -1,3 +1,55 @@
+# Qwen4, GPU-Speicher fuer 16 Experten je Schicht vom 2026-12-18
+
+Auf dem Ryzen 7 4800H und der GTX 1660 Ti (5748 MiB nutzbar) lief Qwen4-35B-A3B UD-Q4_K_M mit dem agollm-Rezept bei 64k Kontext im Profil Balanced ohne CPU-Turbo. Jeder Lauf startete einen eigenen Server, waermte mit einem kurzen Prompt auf und erzeugte mit Greedy-Sampling die angegebene Zahl an Tokens. "Live" ist `build-main-sm75` mit dem Rezept, "Neu" der Build dieser Runde mit `LLAMA_EXPERT_LEND_COMPUTE=1` und `LLAMA_EXPERT_VRAM_RESERVE_MIB=525`. Die Aenderungen sind nicht committet und nicht in agollm eingespielt.
+
+| Fall | Live | Neu | Aenderung |
+|---|---:|---:|---:|
+| 3 kurze Prompts x 384 Tokens, Ausgabe | 37,54 / 37,53 / 37,59 | 40,92 / 39,87 | +7,6 % |
+| 5 lange Prompts (1,9k bis 4,4k Tokens) x 384, Ausgabe | 35,05 / 36,12 | 37,35 / 37,54 | +5,2 % |
+| Dieselben 5 Prompts, Eingabe (14491 Tokens) | 40,20 / 39,32 s | 38,20 / 38,72 s | -3,3 % Zeit |
+| 31825 Tokens Eingabe, 384 Ausgabe | 32,57 / 36,16 | 35,96 / 36,91 | +6 % |
+| Dieselbe Eingabe, Tokens/s | 365,0 / 366,8 | 355,0 / 360,5 / 363,9 / 361,4 | -1,5 % |
+| Edit (772 Tokens Eingabe), 2 Anfragen x 600 | 37,07 / 35,87 | 43,69 / 50,38 | +29 % |
+
+Die Werte sind Tokens/s je Lauf, bei mehreren Prompts das Mittel. Der 30k-Fall hat nur zwei Paare mit unterschiedlichen Ausgaben, die Differenz bei der Eingabe liegt in der Groessenordnung der Streuung. Beim Edit-Fall brach der Live-Stand in einem frueheren Lauf bei der zweiten Anfrage mit HTTP 500 ab (siehe unten).
+
+## Rechenpuffer leiht sich Speicher der Experten
+
+Beim Anlegen des Kontexts reserviert der Scheduler einen Rechenpuffer fuer den groessten Graphen (656,99 MiB). Dieser Speicher fehlte bisher den festen Experten. Mit `LLAMA_EXPERT_LEND_COMPUTE=1` gibt der Kontext den Puffer vor dem Aufbau des Experten-Caches frei. Graphen mit mehr als `LLAMA_EXPERT_TMAX` Tokens lesen die GPU-Experten nicht. Ihr Rechenpuffer belegt deshalb den Speicher der Experten, wenn sonst weniger als Puffergroesse plus `LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB` (Standard 64) frei waeren. Vor dem naechsten kleinen Graphen schreibt der Server die Experten zurueck (98 ms fuer 588 MiB, dazu 39 ms je Prefetch-Platz). Voraussetzung ist `LLAMA_EXPERT_LEND_PARTIAL=1`.
+
+Der Graph-Allokator bekam dafuer einen Verleiher (`ggml_gallocr_set_borrow`, `ggml_backend_sched_set_compute_provider`) und das CUDA-Backend einen Puffer-Alias auf fremden Speicher (`ggml_backend_cuda_buffer_alias`). Die automatische Platzwahl kommt mit 525 MiB Reserve auf 16 statt 8 Experten je Schicht (1,25 GiB). 17 Plaetze waren nicht messbar schneller (40,92 gegen 40,19 und 40,93 Tokens/s) und lassen 75 MiB weniger frei. Die drei Prefetch-Plaetze fuer die Eingabe passen weiterhin.
+
+Mit gleichem S lieferten eigener und geliehener Puffer dieselben Ausgaben. Eine Folge aus zehn Anfragen (4k- und 9k-Prompt, Folgefrage mit Prompt-Cache, Edit, Tool-Aufruf, Sampling) lief mit erzwungenem Verleih und `LLAMA_EXPERT_LEND_VERIFY=1` ohne Fehler: 264 Pruefungen, nach dem Zurueckschreiben keine Abweichung. Die VRAM-Spitze lag bei 5588 MiB, beim 30k-Prompt bei 5580 MiB.
+
+## Sampler-Wechsel ohne neue Reservierung
+
+Der Server entfernt den Backend-Sampler beim Freigeben eines Slots, setzt ihn pro Anfrage und stellt ihn nach jedem nur teilweise angenommenen Entwurf wieder her. Jeder dieser Aufrufe erzwang bisher `sched_reserve`: 335 ms, voruebergehend 657 MiB fuer den groessten Graphen und verwaiste CUDA-Graphen, die erst nach 10 s verschwanden. Bei zwei Edit-Anfragen hintereinander endete das im Live-Stand mit `cudaMalloc failed: out of memory` und HTTP 500. Der Fehler trat in einem von zwei Vergleichslaeufen auf.
+
+`llama_set_sampler` verwirft jetzt nur die gecachten Graphen (`LLAMA_SAMPLER_CHANGE_RESERVE=0`, 1 = altes Verhalten). `LLAMA_BACKEND_GRAPH_EVICT=1` gibt bei einer echten Reservierung die CUDA-Graphen sofort frei und wiederholt eine gescheiterte Graph-Allokation einmal ohne sie. Fuenf Edit-Anfragen in Folge liefen ohne Fehler. Beide Schalter wirken in jedem CUDA-Rezept mit Backend-Sampling.
+
+## Top-k mit fester Reihenfolge
+
+Der Radix-Kernel fuer lange Zeilen (QSA-Gather) trug die Indizes ueber atomare Zaehler ein. Reihenfolge und Auswahl bei gleichen Werten wechselten von Lauf zu Lauf, die nachfolgende Summe damit auch. Bei 4k Tokens unterschieden sich die Log-Wahrscheinlichkeiten des ersten Tokens zwischen gleichen Durchgaengen um bis zu 1,0. Im Live-Stand stimmte bei den fuenf langen Prompts nur einer von fuenf Ausgabe-Hashes zwischen zwei Laeufen ueberein.
+
+`GGML_CUDA_TOPK_RADIX_ORDERED=1` (Standard) ordnet jedem Thread feste Spalten zu, zaehlt im letzten Histogramm-Durchlauf mit und bestimmt die Schreibpositionen ueber eine Praefixsumme. Der Kernel braucht keinen zusaetzlichen Durchlauf (30k Eingabe: 363,9 und 361,4 gegen 362,1 Tokens/s mit dem alten Verhalten). Drei gleiche Durchgaenge liefern jetzt identische Log-Wahrscheinlichkeiten, die Hashes der kurzen und der langen Prompts stimmen zwischen den Laeufen ueberein (3/3 und 5/5). `test-backend-ops` bestand auf CUDA 14331 von 14331 Tests, davon 455 fuer Top-k.
+
+## Verworfen
+
+`LLAMA_EXPERT_PROMPT_REPLAN_TRACE=1` meldet jetzt zusaetzlich den Anteil der Zugriffe, den die jeweils aktuelle Auswahl bediente (`served`). Bisher stand dort nur die Auswahl am Ende der Anfrage.
+
+| Variante | GPU-Treffer | Tokens/s | Urteil |
+|---|---:|---:|---|
+| Nur laufender Austausch (Rezept), 5 lange Prompts | 31,3 % | 37,23 | bleibt |
+| Auswahl aus dem Prompt, dann fest | 28,0 % | 37,34 | entfernt |
+| Auswahl aus dem Prompt, dann Austausch mit Startgewicht 256 Tokens | 29,3 % | 37,80 | entfernt |
+| Wechselschwellen 0,02 / 0,015, 3 kurze Prompts | 41,4 statt 36,5 % | 40,00 / 39,85 statt 40,26 / 40,32 | nicht uebernommen |
+
+Die Auswahl aus dem Prompt sah auf einem frischen Server mit einem einzelnen 4k-Prompt gut aus (34,2 statt 28,5 % Treffer, 37,5 statt 36,1 Tokens/s). Auf dem gemischten Satz verliert sie: Die Auswahl der vorherigen Anfrage ist meist schon passend, und das Lesen eines Prompts sagt die Experten der Antwort schlecht voraus (Python-Prompt 20,6 statt 30,2 %). Die Zaehlung kostete ausserdem 2 bis 5 % bei der Eingabe. Kleinere Schwellen verdoppeln die Wechsel (1761 statt 893 je Lauf, 3279 statt 1664 MiB Kopien zur GPU) und zehren den Gewinn auf. Profilgewicht 0,4, Intervall 16 und zehn Wechsel je Schicht brachten ebenfalls nichts.
+
+Ohne Wirkung blieben auch eine laengere Aufwaermphase fuer CUDA-Graphen (2, 4 oder 8 Aufrufe) und eine Gewichtung der Prompt-Zaehlung auf das Ende. Nicht gebaut wurden die Uebertragung nur der gewichteten Summe der CPU-Experten (etwa 1,5 %) und eine mit dem Gather verschmolzene Attention (etwa 2 % bei langem Kontext).
+
+Skripte, Prompts und Ergebnisse liegen lokal unter `benchmark-results/qwen4-lend-20261218/`. `q4.sh` startet einen Lauf, `stress.py` die Anfragefolge, `det.py` den Vergleich gleicher Durchgaenge, `final.log` enthaelt die Abschlussmessung. Fuer agollm waeren `LLAMA_EXPERT_LEND_COMPUTE`, `LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB`, `LLAMA_EXPERT_VRAM_RESERVE_MIB=525`, `LLAMA_SAMPLER_CHANGE_RESERVE`, `LLAMA_BACKEND_GRAPH_EVICT` und `GGML_CUDA_TOPK_RADIX_ORDERED` im Rezept zu setzen.
+
 # Qwen4, Qwen3.6, Clover: MTP-Catch-up nur K/V, Lend mit Warm-Slots, Restore ueber Pinned-Puffer, PLE-Zeilen parallel vom 2026-12-10
 
 **Ergebnis: Qwen4 prefillt mit beiden Knoepfen bei 4k Tokens mit 510 statt 269 t/s (+89 %), bei 19,5k mit 414 statt 236 (+75 %), bei 55k mit 304 statt 169 (+80 %); der Decode bleibt gleich (12 kurze Prompts: gleiche SHAs, gleiche Draft-Zahlen). Neuer Text liest zufaellige Zeilen der 10,7-GiB-PLE-Tabelle, die nicht neben den Experten in den Page-Cache passt; bisher faultete ein einziger Thread sie mit 4 KiB nach. Mit get_rows auf allen Threads und Zeilen-Hints kostet die kalte Tabelle im 19,5k-Prefill 3 % statt 47 %, und der Decode neuer Prompts steigt von 33,1 auf 35,9 t/s. Der K/V-only-Catch-up schreibt einen bit-identischen Draft-Cache (Hash ueber den ganzen MTP-Cache nach jedem Prefill-Batch, 5 Laeufe off/an/an+Lend gleich). Qwen3.6 und Clover nehmen ihre Prefetch-Slots jetzt aus dem Hot-Store und laufen dafuer wieder mit W8 statt W4: Prefill gleich oder besser (Qwen3.6 4k 408 -> 421, 19,5k 398 -> 424), Decode +1,2 % bzw. +2,4 %.**

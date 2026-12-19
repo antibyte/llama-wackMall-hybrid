@@ -2760,6 +2760,23 @@ void ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, boo
     sched->prefetch_borrow_only = borrow_only;
 }
 
+void ggml_backend_sched_set_compute_provider(ggml_backend_sched_t sched,
+        ggml_gallocr_borrow_get_t get, ggml_gallocr_borrow_put_t put, void * user) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_borrow(sched->galloc, get, put, user);
+}
+
+bool ggml_backend_sched_compute_release(ggml_backend_sched_t sched, bool borrowed_only) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_synchronize(sched);
+    return ggml_gallocr_release(sched->galloc, borrowed_only);
+}
+
+uint64_t ggml_backend_sched_get_alloc_generation(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return ggml_gallocr_get_generation(sched->galloc);
+}
+
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {
     GGML_ASSERT(sched);
     sched->callback_eval = callback;

@@ -412,6 +412,8 @@ private:
     llm_graph_result_ptr gf_res_tree;
     llm_graph_result_ptr gf_res_reserve;
     llm_graph_result * gf_res_active = nullptr;
+    // ggml_backend_sched_get_alloc_generation when gf_res_active was allocated: a change means its buffers are gone
+    uint64_t gf_alloc_generation = 0;
 
     // graphs of small ubatches (decode, speculative verification and drafting), one per shape and most
     // recently used first, kept built with their scheduler split and allocation (ggml_backend_sched_plan_*):
@@ -420,6 +422,9 @@ private:
     llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch);
     // drop every kept graph result and scheduler plan
     void reset_graph_results();
+
+    // drops the device graphs of this context's backends (LLAMA_BACKEND_GRAPH_EVICT); false if there were none to drop
+    bool evict_backend_graphs();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

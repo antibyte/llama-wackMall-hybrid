@@ -396,6 +396,9 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
 
 struct vbuffer {
     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+    bool borrowed[GGML_VBUFFER_MAX_CHUNKS]; // from the borrow provider (ggml_gallocr_set_borrow)
+    ggml_gallocr_borrow_put_t put;
+    void * put_user;
 };
 
 static void ggml_vbuffer_free(struct vbuffer * buf) {
@@ -403,9 +406,22 @@ static void ggml_vbuffer_free(struct vbuffer * buf) {
         return;
     }
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
-        ggml_backend_buffer_free(buf->chunks[i]);
+        if (buf->borrowed[i]) {
+            buf->put(buf->put_user, buf->chunks[i]);
+        } else {
+            ggml_backend_buffer_free(buf->chunks[i]);
+        }
     }
     free(buf);
+}
+
+static bool ggml_vbuffer_is_borrowed(const struct vbuffer * buf) {
+    for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
+        if (buf->borrowed[i]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static size_t ggml_vbuffer_chunk_size(struct vbuffer * buf, int chunk) {
@@ -420,14 +436,26 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage,
+        ggml_gallocr_borrow_get_t get, ggml_gallocr_borrow_put_t put, void * user) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
     }
+    buf->put      = put;
+    buf->put_user = user;
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
+        if (get != NULL && chunk_size > 0) {
+            buf->chunks[n] = get(user, buft, chunk_size);
+            if (buf->chunks[n] != NULL) {
+                GGML_ASSERT(ggml_backend_buffer_get_size(buf->chunks[n]) >= chunk_size);
+                buf->borrowed[n] = true;
+                ggml_backend_buffer_set_usage(buf->chunks[n], usage);
+                continue;
+            }
+        }
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -495,6 +523,11 @@ struct ggml_gallocr {
 
     // bumped whenever a buffer is allocated again or freed (ggml_gallocr_get_generation)
     uint64_t generation;
+
+    // optional provider of compute memory (ggml_gallocr_set_borrow)
+    ggml_gallocr_borrow_get_t borrow_get;
+    ggml_gallocr_borrow_put_t borrow_put;
+    void * borrow_user;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -976,7 +1009,8 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE,
+                        galloc->borrow_get, galloc->borrow_put, galloc->borrow_user);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1011,6 +1045,35 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
 
 uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
     return galloc->generation;
+}
+
+void ggml_gallocr_set_borrow(ggml_gallocr_t galloc, ggml_gallocr_borrow_get_t get, ggml_gallocr_borrow_put_t put, void * user) {
+    GGML_ASSERT((get == NULL) == (put == NULL));
+    galloc->borrow_get  = get;
+    galloc->borrow_put  = put;
+    galloc->borrow_user = user;
+}
+
+bool ggml_gallocr_release(ggml_gallocr_t galloc, bool borrowed_only) {
+    bool released = false;
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct vbuffer * buf = galloc->buffers[i];
+        if (buf == NULL || (borrowed_only && !ggml_vbuffer_is_borrowed(buf))) {
+            continue;
+        }
+        // a buffer type used several times shares one buffer
+        for (int j = i; j < galloc->n_buffers; j++) {
+            if (galloc->buffers[j] == buf) {
+                galloc->buffers[j] = NULL;
+            }
+        }
+        ggml_vbuffer_free(buf);
+        released = true;
+    }
+    if (released) {
+        galloc->generation++;
+    }
+    return released;
 }
 
 bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
