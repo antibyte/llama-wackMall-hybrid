@@ -65,6 +65,184 @@ Vier weitere Rezepte des Live-Builds liefen mit je 200 Tokens auf dem alten und 
 
 Skripte, Prompts und Ergebnisse liegen lokal unter `benchmark-results/qwen4-lend-20261218/`. `q4.sh` startet einen Lauf, `stress.py` die Anfragefolge, `det.py` den Vergleich gleicher Durchgaenge, `final.log` enthaelt die Abschlussmessung, `deploy/` die Pruefungen vom 2026-12-19.
 
+# Qwen4 in agollm am 2026-12-13
+
+Das Rezept `config/llama/qwen4-35b-a3b.yaml` in agollm verwendet jetzt die Kombination aus dem folgenden Vergleich. `GGML_OP_OFFLOAD_MIN_BATCH=128` verschiebt die Schwelle fuer den GPU-Offload. Die GPU startet mit acht Experten pro Schicht aus dem Chat-Profil. Der Server zaehlt die Auswahl der Experten bei kleinen Graphen mit bis zu zwei Tokens. Er prueft erstmals nach mindestens 16 und danach alle 32 ausgewerteten Tokens des Hauptmodells, ob ein Wechsel lohnt. Die Zaehler laufen innerhalb einer Anfrage weiter und beginnen bei jeder neuen Anfrage bei null.
+
+Bis zu sechs Plaetze pro Schicht koennen bei einer Pruefung wechseln. Der Wert eines Experten ist sein Anteil an den Zugriffen plus 0,8 mal sein Anteil am Startprofil. Fuer einen Wechsel braucht der Kandidat mindestens zwei Zugriffe und anfangs mehr als 0,0425 Vorsprung, spaeter mehr als 0,02975. Das gilt bei positivem `LLAMA_EXPERT_DECODE_REPLAN_INTERVAL` im festen Experten-Cache. Ohne diesen Schalter bleibt die bisherige Platzierung nach der Eingabe verfuegbar. Das Rezept nutzt die regulaere libllama aus `build-main-sm75/bin`.
+
+Der Router fordert beim Modellwechsel zunaechst sein normales Leistungsprofil an. Der Qwen4-Server schaltet vor dem Laden der Gewichte und fuer die Inferenz auf Balanced ohne CPU-Turbo. Nach zwei Sekunden Leerlauf stellt `scripts/qwen4-power.sh` den vorherigen Turbozustand wieder her. Sobald kein anderer Worker mehr arbeitet, gilt wieder das Batterieprofil. Der Turbo-Schalter wirkt systemweit. Der Dienstbenutzer braucht auf diesem Rechner die bereits vorhandene Berechtigung fuer `sudo -n /usr/bin/tee /sys/devices/system/cpu/cpufreq/boost`.
+
+Beim Test ueber die agollm-Chat-API wechselte der Rechner nach 0,81 s auf Balanced ohne Turbo. Die Antwort kam nach 24,16 s inklusive Modellwechsel. Ein separater Dienststopp innerhalb der zwei Sekunden Nachlaufzeit stellte ebenfalls Batterieprofil und Turbo wieder her. Der Server ignoriert ein zweites SIGTERM beim Herunterfahren, damit die Freigabe trotz der Signale von systemd und Router zu Ende laeuft. Zweimal Ctrl+C beendet ihn weiterhin direkt.
+
+Die Kontrolle verwendete den von agollm gestarteten Worker direkt auf Port 18080 mit derselben Aufwaermphase und denselben zwoelf Aufgaben wie der Vergleich. Lauf 1 pruefte die Inferenz, Lauf 2 zusaetzlich die Umschaltung beim Laden und den korrigierten Server. Der Mittelwert der Ausgaberaten betrug 37,81 Tokens/s, die Gesamtzeit fuer Ein- und Ausgabe 136,22 s. Die Werte enthalten weder Modellstart noch Aufwaermen. Es gab in dieser Kontrolle keinen erneuten Vergleich mit dem Ausgangsstand.
+
+| Lauf mit je 12 x 384 Tokens | Tokens/s | Gesamt | Tctl max. waehrend der Inferenz | Gleiche Ausgabe-Hashes wie im Siegerlauf |
+|---|---:|---:|---:|---:|
+| `live-142411` | 38,23 | 134,81 s | 73,75 C | 12/12 |
+| `live-143024` | 37,39 | 137,63 s | 73,50 C | 12/12 |
+
+Beide Laeufe bestaetigten die 2022 von 2598 angenommenen MTP-Vorschlaege. Die 151 Aktualisierungen mit insgesamt 2868 Wechseln einschliesslich Aufwaermen stimmten jeweils nach Fensterlaenge, Anzahl der Wechsel, Zahl der betroffenen Schichten und protokollierter Datenmenge mit `stock-combo-nb-balanced` ueberein. Die Messdaten, `verify-winner.py` und `verify-switch.py` liegen lokal unter `benchmark-results/qwen4-predict-20261213/`. Der WLAN-Linkzaehler blieb bei 2.
+
+# Qwen4 nach dem Zuruecksetzen der GPU-Takte am 2026-12-13
+
+Auf dem Ryzen 7 4800H und der GTX 1660 Ti liefen alle folgenden Versuche ohne GPU-Uebertaktung. Die Vega war auf 1600 MHz eingestellt. NVML meldete durchgehend 0 MHz Offset fuer GPU-Kern und Grafikspeicher. Ein separater Durchgang waermte den Dateicache auf. Pro Variante startete ein eigener Server mit 64k Kontext, acht CPU-Threads und acht GPU-Plaetzen pro Schicht. Nach einem Aufwaermprompt erzeugte Qwen4-35B-A3B UD-Q4_K_M je 384 Tokens fuer die zwoelf Aufgaben aus `mix12.jsonl`. Die Ausgaberate ist das arithmetische Mittel der zwoelf Raten. Die Zeiten sind die Summen der Servermessungen ohne Laden und Aufwaermen. Der CPU-Sensor Tctl wurde etwa einmal pro Sekunde ab dem Serverstart ausgelesen.
+
+| Balanced ohne CPU-Turbo, 12 x 384 Tokens | Laeufe | Tokens/s | Eingabe | Ausgabe | Gesamt | Tctl max. |
+|---|---:|---:|---:|---:|---:|---:|
+| Ausgangsstand `e2161a870` und damaliges Rezept | 2 | 31,14 | 20,85 s | 148,69 s | 169,55 s | 72,8 C |
+| Aktiver Build und agollm-Rezept | 2 | 37,05 | 25,26 s | 124,50 s | 149,77 s | 71,9 C |
+| Aktives Rezept mit adaptiver Platzierung | 1 | 35,69 | 25,87 s | 129,34 s | 155,21 s | 71,5 C |
+| Aktives Rezept mit Offload ab 128 | 1 | 34,55 | 14,61 s | 133,61 s | 148,22 s | 76,3 C |
+| Adaptive Platzierung und Offload ab 128 | 2 | 37,30 | 14,42 s | 123,94 s | 138,35 s | 76,5 C |
+
+Der Vergleich mit dem archivierten Ausgangsstand verwendet dieselben Startparameter und Umgebungswerte wie `ref1` vom 12.12. Die Ausgaberaten betrugen 30,21 und 32,06 Tokens/s gegenueber 37,10 und 37,00 mit dem aktiven Rezept. Die Reihenfolge der beiden Builds war im zweiten Vergleich umgekehrt. Bei allen vier Laeufen stimmten die zwoelf Ausgabe-Hashes und die je Aufgabe angenommenen Vorschlaege ueberein (2017 von 2602 insgesamt). Das aktive Rezept war im Mittel bei jeder Aufgabe schneller. Es brachte +18,99 % bei der Ausgabe und sparte 19,78 s fuer Ein- und Ausgabe zusammen. Die 20-Prozent-Marke liegt fuer diese Messreihe bei 37,36 Tokens/s.
+
+Die Kombination aus adaptiver Platzierung und `GGML_OP_OFFLOAD_MIN_BATCH=128` erreichte 38,06 und 36,54 Tokens/s. Das Mittel liegt 19,80 % ueber dem Ausgangsstand. Gegenueber dem aktiven Rezept ist der Unterschied von +0,68 % kleiner als die Schwankung zwischen den beiden Laeufen. Von 11,41 s Zeitgewinn stammten 10,85 s aus der Verarbeitung der kurzen Eingaben (51 bis 84 Tokens). Die Kombination lieferte in beiden Laeufen untereinander gleiche Hashes und nahm 2022 von 2598 Vorschlaegen an. Alle zwoelf Hashes wichen vom aktiven Rezept ab. Die Messung erlaubt keine Aussage ueber die Antwortqualitaet. Das agollm-Rezept blieb unveraendert.
+
+Mit dem System76-Profil Performance und aktivem CPU-Turbo erreichte das aktive Rezept 36,61 Tokens/s bei maximal 100,9 C. Die adaptive Expertenauswahl aus dem folgenden Abschnitt erreichte 36,40 Tokens/s bei maximal 102,3 C. Die 160 Aktualisierungen uebertrugen 4996 MiB in insgesamt 1,14 s. Beim Versuch mit adaptiver Auswahl und `GGML_OP_OFFLOAD_MIN_BATCH=128` brach der Test bei einem Messwert von 103,75 C ab. Bei 103 C war im Messskript eine vorsorgliche Abbruchgrenze gesetzt. Der unvollstaendige Lauf geht in keinen Vergleich ein.
+
+Zur Trennung von CPU-Turbo und Energieprofil lief das aktive Rezept einmal mit Performance ohne Turbo. Dabei sank die Spitze auf 72,3 C und die Ausgabe auf 35,18 Tokens/s. Die Eingabe und Ausgabe dauerten zusammen 157,01 s. Balanced ohne Turbo erreichte mit unveraenderten Ausgabe-Hashes und derselben Zahl an generierten und angenommenen MTP-Vorschlaegen 149,77 s und maximal 71,9 C. Das ist bei der Gesamtzeit praktisch gleichauf mit Performance und Turbo (149,91 s). Fuer die beiden Performance-Einstellungen gab es jeweils einen vollstaendigen Durchgang mit dem aktiven Rezept.
+
+Der separate Test mit 4070 Eingabetokens und 256 Ausgabetokens lief im Profil Balanced mit CPU-Turbo. Das aktive Rezept brauchte 15,70 s (35,26 Tokens/s bei der Ausgabe), die adaptive Auswahl 15,52 s (35,63) und die Kombination mit der hoeheren Auslagerungsschwelle 15,75 s (34,55). Alle drei Ausgaben unterschieden sich. Ein einzelner Prompt reicht nicht fuer eine allgemeine Aussage zu langen Kontexten.
+
+Unter `benchmark-results/qwen4-predict-20261213/` liegen der lokale Testablauf in `stock.py`, die Auswertung in `stock_report.py`, `stock_pairs.py` und `stock_stats.py` sowie der Temperaturverlauf in `qwen4-taktvergleich.png`. Der durch ein Terminationssignal unvollstaendige zweite Lauf des Ausgangsstands wurde wiederholt. Die Auswertung nutzt nur vollstaendige Durchgaenge. Es gab in dieser Serie keinen Neustart und keinen Wechsel des WLAN-Linkzaehlers. CPU-Turbo und Energieprofil wurden nach den Tests zurueckgesetzt, beide GPU-Uebertaktungen blieben aus.
+
+# Qwen4, Expertenauswahl waehrend der Antwort vom 2026-12-13
+
+Der zweite Versuch nutzt die Zugriffe auf jede Schicht seit Beginn der aktuellen Antwort. Er prueft erstmals nach 16 verarbeiteten Tokens des Hauptmodells, dann alle 32 Tokens, ob sich ein Wechsel lohnt. Nur Batches mit einem oder zwei Tokens zaehlen. Fuer jeden Experten wird sein Anteil an den Zugriffen zum 0,8-fachen Anteil im Chat-Profil addiert. Ein Kandidat muss mindestens zweimal vorgekommen sein und den schwaechsten belegten Platz um mehr als 0,34/8 uebertreffen, spaeter um mehr als 0,238/8. Pro Schicht wechseln hoechstens sechs Plaetze. Die Gewichte bleiben ueber Anfragen hinweg auf der GPU, die Haeufigkeitszaehler beginnen pro Anfrage bei null.
+
+Zur Vorauswahl dienten 413 aufgezeichnete Pruefschritte und 1440 Kombinationen aus Intervall, Gewichtung, Wechselgrenze und weiteren Parametern. Die Simulation schaetzt die Zeit fuer unterschiedliche CPU-Gewichte mit 38 GB/s und fuer Kopien zur GPU mit 5,55 GB/s. Sie beruecksichtigt fuer jede Entscheidung nur vorherige Zugriffe. Im Server schnitt die einfache Summe besser ab als die in der Simulation aussichtsreiche Abwertung aelterer Zugriffe.
+
+Die Wiedergabe verwendet die sechs Aufgaben mit je 256 Tokens aus dem folgenden Abschnitt. Die 2428 Sampler-Aufrufe einschliesslich Aufwaermphase, die angewendeten Tokens, die sechs Antwort-Hashes, die 846 Pruefschritte und die 685 von 871 angenommenen Vorschlaege stimmen in allen Laeufen ueberein. Die Zeiten fuer den Austausch enthalten die Auswahl, die Kopien und die aktualisierten Zuordnungen. Der Aufwaermprompt zaehlt nicht zur Messung.
+
+| Gleiche Tokenfolge, 64k Kontext | Laeufe | Tokens/s | Ausgabezeit | Kopien zur GPU je Lauf | Zeit fuer Wechsel |
+|---|---:|---:|---:|---:|---:|
+| Festes Chat-Profil, 8 Plaetze | 2 | 38,69 | 39,79 s | 0 MiB | 0 ms |
+| Bisheriger Versuch, nur die letzten 48 Tokens | 1 | 39,02 | 39,47 s | 4899,5 MiB | 943 ms |
+| Alte Zaehler alle 32 Tokens mit 0,65 gewichtet | 1 | 39,24 | 39,21 s | 3505 MiB | 756 ms |
+| Intervall 16, Gewicht 0,9, Profil 0,1, bis zu 5 Wechsel bei Vorsprung > 0,24/8 | 1 | 38,40 | 40,15 s | 3982 MiB | 892 ms |
+| Alle Zugriffe der Antwort gleich gewichtet | 2 | 39,62 | 38,92 s | 2465 MiB | 544 ms |
+| Dazu CPU-Chunk 64 und Down-Prefetch 0 | 1 | 40,61 | 37,97 s | 2465 MiB | 544 ms |
+| Statt der CPU-Aenderung 9 Plaetze je Schicht | 1 | 40,75 | 37,82 s | 2575 MiB | 560 ms |
+
+Die beiden Kontrolllaeufe ergaben 38,15 und 39,23 Tokens/s. Die Auswahl nach allen bisherigen Zugriffen brachte 40,01 und 39,22 Tokens/s, im Mittel +2,39 %. Sie kopierte 49,7 % weniger Daten als der 48-Token-Versuch. Bei 66 von 1541 Aufrufen des Hauptmodells nach der Aufwaermphase haette der Sampler ein anderes Token gewaehlt als mit festem Profil. Die Wiederholungen mit und ohne CPU-Aenderung ergaben dieselbe Wahl des Hauptmodells. Vor der Wiedergabe gezogene Draft-Tokens variierten auch zwischen den beiden Kontrolllaeufen.
+
+Im separaten Diagnoselauf stimmten bei 52 Aktualisierungen und einer weiteren beim Aufwaermen jeweils alle 120 Speicher mit 1080 Slots einschliesslich Sentinels sowie die GPU-Zuordnungstabellen mit der CPU-Vorlage ueberein. Auf denselben 538240 Expertenaufrufen in 843 kleinen Pruefschritten steigt die GPU-Trefferquote von 15,48 auf 25,20 %. Aus den GGUF-Groessen folgen 847,61 bzw. 770,88 MB unterschiedliche CPU-Gewichte pro Schritt (-9,05 %). Der Rueckgang reicht je Aufgabe von 4,25 % bei JSON bis 18,73 % bei Mathe. Eine rueckblickend optimale, pro Antwort feste Auswahl von acht Experten je Schicht haette 677,02 MB benoetigt. Diese Rechnung kennt die ganze Antwort und ignoriert Wechselkosten und CPU-Caches.
+
+Sechs neue Aufgaben mit 68 bis 97 Eingabetokens prueften die freie Ausgabe. Jeder Lauf startete einen eigenen Server und erzeugte mit Greedy-Sampling je 256 Tokens einschliesslich des Denkanteils. Die Tabelle zeigt das arithmetische Mittel der Ausgaberaten und die Summe der vom Server gemeldeten Zeiten fuer die sechs Anfragen ohne Start und Aufwaermphase.
+
+| Freie Ausgabe, neue Aufgaben | Tokens/s | Eingabe | Ein- und Ausgabe | Angenommene Vorschlaege |
+|---|---:|---:|---:|---:|
+| Fest, 8 Plaetze, Mittel der Kontrollen | 38,30 | 13,48 s | 53,67 s | 672/855 |
+| Adaptiv, 8 Plaetze | 39,99 | 13,49 s | 51,97 s | 679/848 |
+| Adaptiv, 8 Plaetze, CPU-Chunk 64 und Down-Prefetch 0 | 39,20 | 13,48 s | 52,76 s | 679/848 |
+| Fest, 9 Plaetze | 38,87 | 13,50 s | 53,09 s | 672/855 |
+| Adaptiv, 9 Plaetze | 39,16 | 13,45 s | 52,84 s | 672/852 |
+| Fest, 8 Plaetze, Offload ab 128 | 37,17 | 7,03 s | 48,55 s | 663/864 |
+| Adaptiv, 8 Plaetze, Offload ab 128 | 39,08 | 6,94 s | 46,39 s | 675/866 |
+
+Die adaptive Auswahl mit acht Plaetzen war bei fuenf von sechs Aufgaben schneller als der Mittelwert der beiden Kontrollen (37,51 und 39,10 Tokens/s). Das Plus von 4,42 % umfasst auch die veraenderte Tokenfolge. Alle sechs Ausgabe-Hashes weichen von der Referenz ab. Die beiden CPU-Einstellungen erzeugten untereinander identische Ausgaben. Fuer neun Plaetze sank die Reserve im Test von 512 auf 384 MiB. Bei diesem Budget ergab die adaptive Auswahl gegenueber der festen nur +0,76 %. Mit `GGML_OP_OFFLOAD_MIN_BATCH=128` verlagert der Scheduler weniger kleine Operationen auf die GPU. Zusammen mit der adaptiven Auswahl sank die gesamte Zeit um 7,28 s (-13,6 %). Jede Variante ausser der Referenz lief einmal.
+
+Beim urspruenglichen Vergleich mit 12 x 384 Tokens erreichte die Kontrolle `mixCtrl` 38,62 Tokens/s. Alle zwoelf Ausgabe-Hashes und die 2017 von 2602 angenommenen Vorschlaege stimmen mit `fast` vom 12.12. ueberein. Ein Systemreset unterbrach `mixBest`. Das Serverlog ist unvollstaendig und es gibt kein Ergebnis fuer den gesamten Lauf. Die Kombination mit Offload ab 128 und der laengere Prompt wurden in dieser Serie nicht mehr gemessen. Ein Gewinn von 20 % gegenueber dem Ausgangsstand von 34,46 Tokens/s ist nicht belegt.
+
+Der Kernel meldete beim Neustart um 13:16 Uhr `Previous system reset reason [0x08000800]` (AMD Data Fabric Sync Flood, Bit 27). Die [Kernel-Dokumentation](https://docs.kernel.org/arch/x86/amd-debugging.html#random-reboot-issues) ordnet das als internen, unkorrigierten Fehler ein. Die Dienste setzten beim Start 1700 MHz fuer die Vega und einen VRAM-Offset von +1000 MHz fuer die GTX 1660 Ti. Ein kausaler Zusammenhang mit dem Reset ist nicht nachgewiesen. Die Daten gelten fuer diesen Taktzustand.
+
+Die lokale Messreihe steht in `benchmark-results/qwen4-predict-20261213/`. `build.py` erstellt isolierte Bibliotheken auf Basis des 48-Token-Versuchs. `trials.txt` enthaelt die Serveraufrufe und `fresh.jsonl` die neuen Aufgaben. `eval.py` prueft die Wiedergabe, `validate.py` den Diagnoselauf und `compare.py` die beiden Kontrollpaare. `traffic.py selected.txt`, `breakdown.py` und `potential.py selected.txt` werten die Routerdaten aus. Das agollm-Rezept und der produktive Server blieben in dieser Runde unveraendert.
+
+# Qwen4, Auswahl der GPU-Experten vom 2026-12-13
+
+Auf dem Ryzen 7 4800H und der GTX 1660 Ti blieb das Budget fuer feste Experten bei maximal 600,5 MiB plus 75,06 MiB fuer Sentinel-Slots. Grundlage war das agollm-Rezept fuer Qwen4-35B-A3B UD-Q4_K_M bei 64k Kontext mit MTP, acht Threads und acht GPU-Experten je Schicht. Die Tests aenderten weder die Quantisierung noch die Zahl der gerouteten Experten. Jeder Lauf startete einen frischen Server im Performance-Profil, waermte mit einem separaten Prompt auf und erzeugte 256 Tokens je Anfrage mit Greedy-Sampling.
+
+| Vorversuch mit Go, Python und Erklaertext | Laeufe | Mittlere Tokens/s |
+|---|---:|---:|
+| Bisheriges Profil | 3 | 39,23 |
+| 318 feste Plaetze, je nach Schicht 4 bis 13 | 1 | 38,55 |
+| Nach dem Prompt bis zu 4 Wechsel je Schicht, Profilgewicht 2 | 1 | 37,19 |
+| Nach dem Prompt bis zu 8 Wechsel je Schicht, Profilgewicht 0,5 | 2 | 39,49 |
+| Nach 48 verarbeiteten Tokens bis zu 2 Wechsel je Schicht | 1 | 40,29 |
+| Nach 80 verarbeiteten Tokens bis zu 2 Wechsel je Schicht | 1 | 38,96 |
+
+Die feste Umverteilung mit `tools/optimize_expert_placement.py --reference-slots 8 --objective counts --min-slots 1 --max-slots 64` verwendet dieselbe Heat-CSV wie agollm. Die Abdeckung auf dem separaten Profil `usage-heldout.csv` steigt nur von 16,27 auf 16,39 %. Fuer den Wechsel nach dem Prompt lief die vorhandene Funktion `LLAMA_EXPERT_PROMPT_REPLAN` ab 32 Eingabetokens. Die Variante fuer laufende Antworten ist ein isolierter Test-Build. Er sammelt die Expertenaufrufe der letzten 48 bzw. 80 Tokens aus den kleinen Pruef-Batches des Hauptmodells, gewichtet das bisherige Profil mit 0,25 und verwendet die vorhandene Austauschfunktion. Bei zwei Tokens pro Schritt sind 48 Tokens etwa 24 Pruefschritte. Alle Varianten mit Austausch liefen mit `LLAMA_EXPERT_PROMPT_REPLAN_PAGES=0`.
+
+Fuer den zweiten Test blieben sechs andere Prompts aus `mix12.jsonl` uebrig (math, email, review, story, plan, json). Der erste Durchgang zeichnete die frei erzeugten Tokens und die Vorschlaege auf. Bei der Wiedergabe rechneten Haupt- und Entwurfsmodell weiter, der Test-Sampler verwendete anschliessend die aufgezeichneten Entscheidungen. Damit blieben die 846 Pruefschritte und die 685 von 871 akzeptierten Vorschlaege gleich. Die Wiedergabe misst die Zeit bei gleicher Tokenfolge. Sie eignet sich nicht zur Bewertung der Antwortqualitaet.
+
+| Wiedergabe, 6 x 256 Tokens | Tokens/s | Ausgabezeit | Davon Expertenwechsel |
+|---|---:|---:|---:|
+| Bisheriges Profil, Mittel der beiden Kontrolllaeufe | 38,68 | 39,79 s | 0 ms |
+| Nach dem Prompt bis zu 8 Wechsel | 38,58 | 39,90 s | 315 ms |
+| Alle 48 Tokens bis zu 2 Wechsel | 39,35 | 39,22 s | 924 ms |
+
+Der regelmaessige Austausch brachte bei gleicher Tokenfolge im Mittel +1,73 %. Die Matheaufgabe profitierte mit +4,21 Tokens/s am meisten. Bei 67 von 1573 Sampler-Aufrufen des Hauptmodells einschliesslich Aufwaermphase wich die berechnete Auswahl von der vorgegebenen ab.
+
+| Freie Ausgabe, dieselben 6 Aufgaben | Tokens/s | Zeit fuer Ein- und Ausgabe | Gleiche Antwort-Hashes |
+|---|---:|---:|---:|
+| Bisheriges Profil, Mittel aus 38,52 und 39,00 | 38,76 | 51,73 s | 6/6 |
+| Wechsel alle 48 Tokens | 38,85 | 51,74 s | 0/6 |
+| Wechsel alle 48 Tokens, CPU-Chunk 64 und Down-Prefetch 0 | 39,34 | 51,18 s | 0/6 |
+
+Der regelmaessige Austausch allein brachte bei freier Ausgabe +0,22 % im Mittel. Die Kombination mit den beiden CPU-Einstellungen ergab +1,51 % und sparte 0,55 s in sechs Anfragen. Beide Varianten mit Austausch lieferten untereinander gleiche Antworten und akzeptierten 684 von 873 Draft-Tokens. Pro Variante gab es nur einen Durchgang. Auf diesen kurzen Prompts ist der Vorteil zu klein und zu aufgabenabhaengig fuer eine Umstellung des agollm-Rezepts. Lange Kontexte wurden in diesem Versuch nicht gemessen.
+
+Ein separater Diagnoselauf las nach jedem der 33 Wechsel alle Gewichte und Zuordnungstabellen zurueck. In jeweils 120 Speichern mit zusammen 1080 Slots einschliesslich der Sentinels gab es keine Abweichungen. Bei den 843 Pruefschritten mit einem oder zwei Tokens waere das feste Profil auf denselben 538240 Expertenaufrufen auf 15,48 % GPU-Treffer gekommen. Der regelmaessige Austausch erreichte 24,33 %. Die Summe der je Schritt benoetigten unterschiedlichen CPU-Gewichte sank von 847 auf 777 MB (-8,31 %). Die Schaetzung aus den GGUF-Groessen beruecksichtigt weder Cacheeffekte noch das Nachladen auf die GPU. Allein diese Wechsel uebertrugen im Wiedergabetest 4899,5 MiB. Drei breitere Pruefschritte gingen nur in die Zeitmessung ein.
+
+Die lokalen Versuche liegen unter `benchmark-results/qwen4-experts-20261213/`. `buildperiod.py` baut die isolierte Variante aus einer Kopie von `src/llama-expert-tier.cpp`. `playback.py` ergaenzt die Wiedergabe, `trace.py` und `readback.py` die Diagnose. Das regulaere Server-Binary und die produktiven Bibliotheken blieben unveraendert. Die Laeufe mit freier Ausgabe heissen `record`, `recent`, `combo` und `base-live`. `record` zeichnet die Entscheidungen auf, `base-live` verwendet den unveraenderten Server. `play-base`, `play-48`, `play-p8` und `play-base2` messen die Wiedergabe. `checkseq.py` prueft die Folge einschliesslich der Vorschlaege. `traffic.py debug-ids.txt` und `breakdown.py` werten `play-debug` aus. Im produktiven Build steuert `LLAMA_EXPERT_PROMPT_REPLAN` den einmaligen Austausch nach dem Prompt.
+
+# CPU-Experten auf dem Ryzen 7 4800H vom 2026-12-13
+
+Qwen4-35B-A3B UD-Q4_K_M lief im Performance-Profil mit der GTX 1660 Ti und dem agollm-Rezept vom 12.12. bei 64k Kontext, acht Threads und acht GPU-Experten je Layer. Zwei Einstellungen beschleunigten die CPU-Experten zusammen. Mit `LLAMA_EXPERT_CPU_CHUNK=64` verteilt die Down-Projektion ihre 2048 Zeilen dynamisch auf 32 Arbeitspakete. Mit `LLAMA_EXPERT_CPU_DOWN_PREFETCH=0` entfallen die expliziten Prefetches dieser Gewichte.
+
+| Qwen4, je 3 kurze Prompts mit je 256 Ausgabetokens | Decode in Tokens/s | Promptzeit gesamt | Gleiche Antwort-Hashes |
+|---|---:|---:|---:|
+| Bisher (128 Zeilen, Prefetch 4), Lauf A1 | 39,29 | 5,96 s | Referenz |
+| 64 Zeilen, Prefetch 0, Lauf B1 | 39,70 | 5,96 s | 3/3 |
+| 64 Zeilen, Prefetch 0, Lauf B2 | 39,68 | 5,98 s | 3/3 |
+| Bisher, Lauf A2 | 38,94 | 5,97 s | 3/3 |
+| Bisher plus `LLAMA_EXPERT_CPU_ASYNC=1` | 37,57 | 5,98 s | 3/3 |
+| Bisher plus `GGML_OP_OFFLOAD_MIN_BATCH=128` | 38,16 | 2,95 s | 0/3 |
+
+Der Vergleich A-B-B-A ergibt im Mittel 39,12 bzw. 39,69 Tokens/s (+1,46 %). In jedem dieser vier Laeufe akzeptierte das Modell 343 von 422 Draft-Tokens. Die Pruefung eines Vorschlags sank im Mittel von 41,75 auf 41,07 ms. Die hoehere Offload-Schwelle im separaten Versuch halbierte die Promptzeit fuer Eingaben von 52 bis 70 Tokens. Sie aenderte alle drei Antworten und die Draft-Annahme (332 von 431).
+
+Beim groesseren Vergleich mit `mix12.jsonl` und je 384 Ausgabetokens erreichten 64 Zeilen und Prefetch 0 in zwei Laeufen 38,45 und 38,43 Tokens/s (`mix-blk`, `mix-blk2`). Das Mittel von 38,44 lag 1,82 % ueber der dazwischen gemessenen Referenz mit 37,75 (`mix-ref`) und 0,25 % unter den 38,53 vom 12.12. (`fast`). Vor `mix-ref` lief nach dem Modellwechsel ein eigener Aufwaermdurchgang (`warmback`). Beide Varianten lieferten bei allen zwoelf Anfragen dieselben Antwort-Hashes und jeweils 2017 von 2602 akzeptierte Draft-Tokens. Die Streuung der Referenz ist groesser als der gemessene Vorteil. Das agollm-Rezept bleibt bei 128 Zeilen und Prefetch 4.
+
+Die separate Zeitmessung mit `LLAMA_EXPERT_TIMING=1` ergab im Mittel ueber 328 Schritte 23,81 ms pro Schritt fuer die CPU-Experten aller 40 Layer. Davon entfielen 14,19 ms auf Gate/Up, 8,87 ms auf Down und 0,35 ms auf Aktivierung und Quantisierung. Das Profiling erzwingt zusaetzliche Synchronisation und blieb bei den Durchsatzmessungen aus.
+
+Bei 152 aufgezeichneten Zwei-Token-Schritten (einschliesslich Aufwaermphase) liefen je Layer im Mittel 13,70 von 16 Expertenaufrufen auf der CPU. Sie brauchten 11,10 verschiedene CPU-Experten. Aus den GGUF-Tensorgroessen ergeben sich im Mittel 875 MB unterschiedliche Gewichte pro Schritt.
+
+Auf einem Ausschnitt von 32 Schritten mit je 837 MB im Mittel dauerte das reine Lesen einer Adresse je 64-Byte-Cachezeile 20,36 ms (41,1 GB/s). Der komplette CPU-Operator mit denselben Gewichten, aufgezeichneten Experten-IDs und synthetischen Eingaben brauchte mit 64 Zeilen und Prefetch 0 im Median 21,84 ms. Die Bandbreite ist eine Schaetzung aus den Tensorgroessen und der Laufzeit. Mit nur dem ersten Token jedes Schritts sank die Zeit des Operators von 13,32 auf 13,03 ms. Die CPU-Ergebnisse blieben jeweils bitgleich. Mehr als acht Threads, zusaetzliche Prefetches und spezialisierte AVX2-Schleifen fuer zwei Tokens brachten keinen stabilen Vorteil.
+
+Qwen3.6-35B-A3B nutzt im agollm-Rezept bereits 64 Zeilen und Prefetch 0. Der installierte Worker mit LoRA und DFlash lieferte nach dem Modellwechsel zuerst 38,10 Tokens/s. Bei warmem Dateicache ergaben zwei Laeufe mit `OMP_PLACES=cores OMP_PROC_BIND=close` im Mittel 40,18 Tokens/s und die zwei folgenden ohne Bindung 40,21 Tokens/s. Alle sechs Antwort-Hashes und Draft-Zahlen stimmten ueberein. Eine feste Kernbindung brachte hier keinen messbaren Gewinn.
+
+Die lokalen Daten liegen unter `benchmark-results/cpu-moe-20261213/`. Das unten beschriebene `mbench.py` lief mit `--prompts go,code,essay --tokens 256 --repeats 1 --chat --warmup-prompt "Nenne drei Farben."` und einem frischen Server pro Lauf (Qwen3.6 mit 192 Tokens). Die Einstellungen und Ergebnisse stehen in `runs/live-*` und `runs/q36-*` jeweils in `env.json` und `summary.json`. `phases.py`, `traffic.py`, `replay.cpp`, `read.cpp`, `grid3.jsonl` und `read.log` dokumentieren die separaten CPU-Messungen.
+
+# Qwen4-35B-A3B auf der GTX 1660 Ti vom 2026-12-12
+
+Gemessen auf dem Ryzen 7 4800H im Performance-Profil mit dem lokalen agollm-Rezept fuer UD-Q4_K_M, 65536 Kontext, f16-KV, Batch und Ubatch 2048, acht CPU-Threads und acht GPU-Experten je Layer. Jeder Durchgang startet einen frischen Server, waermt mit einem separaten Prompt auf und erzeugt einmal 384 Tokens je kurzem Prompt aus `mix12.jsonl` mit Greedy-Sampling. So kennt ngram-mod die Antworten beim Start noch nicht. Die Tabelle zeigt das arithmetische Mittel der zwoelf Decode-Raten.
+
+| Lauf | Tokens/s | Aenderung | Gleiche Antwort-Hashes |
+|---|---:|---:|---:|
+| Ausgangsstand `e2161a870` | 34,46 | | |
+| Neue Engine, gleiches Rezept | 35,47 | +2,9 % | 12/12 |
+| Neue Engine mit Laufzeitabstimmung | 38,53 | +11,8 % | 12/12 |
+
+Die angestrebten 41,35 Tokens/s (+20 %) wurden nicht erreicht. Mit Laufzeitabstimmung waren alle zwoelf Decodes schneller als auf dem Ausgangsstand. Fuer die insgesamt 4608 Ausgabetokens sank die Decode-Zeit von 133,89 auf 119,75 s. Die Promptzeit stieg von 21,49 auf 23,61 s. In allen drei Laeufen wurden 2017 von 2602 Draft-Tokens akzeptiert. Die Zahlen gelten fuer je einen Durchgang pro Einstellung mit kurzen Prompts. Der Durchsatz bei gefuelltem Kontext wurde hier nicht gemessen.
+
+- CUDA verteilt bei der Zwei-Token-Pruefung die 260 Zeilen der Q8_0-Projektion auf 260 statt 33 Bloecke. Der letzte Block liest damit nur gueltige Gewichtszeilen. Ein Block mit einem einzelnen Warp braucht keine Barriere fuer die Teilsummen anderer Warps. Der warme Mikrobenchmark (K=8192, M=260, N=2, Median aus sieben Messungen mit je 140 Graphen) faellt von 21,7 auf 13,1 us. Bei M=1024 kostet eine Zeile pro Block dagegen 46 statt 35 us. Deshalb bleibt es dort bei acht.
+- Bei MOE_COLD schreibt jede berechnete Kombination aus Token und Slot genau eine Ausgabespalte. Nur ausgelassene Spalten werden genullt. Nur aktive Experten brauchen initialisierte Arbeitszaehler. Treffen beide Tokens denselben Experten, verwendet er jetzt dieselbe Zeilenzahl pro Arbeitspaket wie bei einem Token.
+- Der Server kopiert den Sampler vor der Pruefung nur, wenn die maximale Ruecknahme eine Wiederherstellung aus dem Checkpoint erfordern kann. Bei einem Draft-Token reicht der vorhandene rekurrente Zustand.
+
+Fuer den zusaetzlichen Test mit Laufzeitabstimmung wurden die folgenden Werte im Serverprozess gesetzt. Am Q6_K-Ausgabekopf des Drafts (K=2048, M=248320, N=1) bringen vier statt zwei Zeilen pro Block im Mikrobenchmark 1,64 statt 1,84 ms. GPU-Sampling kann bei kurzen Eingaben die Promptzeit erhoehen. Bei anderen Samplern oder Seeds sind die Antworten nicht notwendigerweise identisch.
+
+```sh
+export OMP_PLACES=cores OMP_PROC_BIND=close
+export LLAMA_MTP_CATCHUP_KV_ONLY=2 GGML_CUDA_MMVQ_Q6_K_NCOLS1_ROWS=4
+export LLAMA_EXPERT_CPU_CHUNK=128 LLAMA_EXPERT_CPU_MULTI_ROW=1
+export LLAMA_ARG_BACKEND_SAMPLING=1
+```
+
+Die lokalen Messdaten liegen unter `benchmark-results/qwen4-decode-20261212/`. Die Verzeichnisse `runs/ref1`, `runs/final` und `runs/fast` enthalten die Startparameter, das Serverlog und die Ergebnisse pro Prompt. Das lokale Skript `benchmark-results/qwen4-35b-a3b-20261204/tools/mbench.py` lief mit `--tokens 384 --repeats 1 --chat --warmup-prompt "Nenne drei Farben."` und dem Korpus `data/mix12.jsonl`. Fuer dieses Skript die Werte oben einzeln mit `--env NAME=WERT` uebergeben, da es die Umgebung aus dem Rezept aufbaut.
+
+Alle 20 CUDA-Matrizentests im Mikrobenchmark liefern bytegleiche Ausgaben. Die beiden neuen Faelle in `test-backend-ops` laufen auf der GTX 1660 Ti unter Compute Sanitizer ohne Speicherfehler. Der separate Editiertest `edit_go` mit laengeren ngram-mod-Drafts (512 Ausgabetokens, gleiches Rezept) ergibt 48,36 bzw. 49,19 Tokens/s, denselben Antwort-Hash und jeweils 405 von 413 akzeptierte Draft-Tokens.
+
 # Qwen4, Qwen3.6, Clover: MTP-Catch-up nur K/V, Lend mit Warm-Slots, Restore ueber Pinned-Puffer, PLE-Zeilen parallel vom 2026-12-10
 
 **Ergebnis: Qwen4 prefillt mit beiden Knoepfen bei 4k Tokens mit 510 statt 269 t/s (+89 %), bei 19,5k mit 414 statt 236 (+75 %), bei 55k mit 304 statt 169 (+80 %); der Decode bleibt gleich (12 kurze Prompts: gleiche SHAs, gleiche Draft-Zahlen). Neuer Text liest zufaellige Zeilen der 10,7-GiB-PLE-Tabelle, die nicht neben den Experten in den Page-Cache passt; bisher faultete ein einziger Thread sie mit 4 KiB nach. Mit get_rows auf allen Threads und Zeilen-Hints kostet die kalte Tabelle im 19,5k-Prefill 3 % statt 47 %, und der Decode neuer Prompts steigt von 33,1 auf 35,9 t/s. Der K/V-only-Catch-up schreibt einen bit-identischen Draft-Cache (Hash ueber den ganzen MTP-Cache nach jedem Prefill-Batch, 5 Laeufe off/an/an+Lend gleich). Qwen3.6 und Clover nehmen ihre Prefetch-Slots jetzt aus dem Hot-Store und laufen dafuer wieder mit W8 statt W4: Prefill gleich oder besser (Qwen3.6 4k 408 -> 421, 19,5k 398 -> 424), Decode +1,2 % bzw. +2,4 %.**

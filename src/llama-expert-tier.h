@@ -114,6 +114,13 @@ struct llama_model;
 //                                selections the hot sets of their time, the final hot
 //                                set, the seed set and the best static set served
 //                                (diagnostic)
+//   LLAMA_EXPERT_DECODE_REPLAN_INTERVAL - n > 0: instead of the prompt, the small graphs
+//                                of the request are counted and the hot set is
+//                                replanned after LLAMA_EXPERT_PROMPT_REPLAN_MIN_TOKENS
+//                                and then every n tokens (default 0)
+//   LLAMA_EXPERT_DECODE_REPLAN_FIRST_MARGIN, LLAMA_EXPERT_DECODE_REPLAN_MARGIN - value
+//                                lead a newcomer needs over the resident at the first
+//                                and at later decode replans (default 0)
 
 namespace llama_expert_tier {
 
@@ -163,7 +170,8 @@ void begin_ubatch(uint32_t n_tokens);
 
 // LLAMA_EXPERT_PROMPT_REPLAN: counts prompt graphs and, before the first smaller graph after them, swaps the hot set
 // toward the prompt's routing (synchronizes sched first). Call from the compute path only, after begin_ubatch;
-// may_trigger = false for MTP contexts: they count, but only the target's first decode graph applies the replan.
+// LLAMA_EXPERT_DECODE_REPLAN_INTERVAL instead replans periodically from small graphs since request_begin().
+// may_trigger = false for MTP contexts: only target graphs apply the replan.
 void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigger);
 
 // drop-in replacement for ggml_mul_mat_id on MoE expert weights:

@@ -142,7 +142,7 @@ static void test_rows4(enum ggml_type type) {
     }
 }
 
-static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml_type down_type) {
+static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml_type down_type, int tail_rank = 0) {
     constexpr int n_embd = 512;
     constexpr int n_ff = 512;
     constexpr int n_out = 256;
@@ -164,6 +164,7 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
     fill_moe_weight(down, 3);
 
     std::array<int32_t, n_expert + 1> expected_counts{};
+    std::array<bool, n_expert> selected{};
     for (int t = 0; t < n_tokens; ++t) {
         for (int i = 0; i < n_embd; ++i) {
             ((float *) x->data)[t*n_embd + i] = float((i*13 + t*19) % 127 - 63)*0.01f;
@@ -171,6 +172,7 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
         for (int k = 0; k < n_ids; ++k) {
             const int e = (t/2 + k) % n_expert;
             ((int32_t *) ids->data)[t*n_ids + k] = e;
+            selected[e] |= tail_rank == 0 || k < tail_rank;
             ++expected_counts[e];
             ++expected_counts[n_expert];
         }
@@ -185,6 +187,7 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
     ggml_cpu_moe_set_reuse_rows(optimized);
     ggml_cpu_moe_set_multi_row(optimized);
     ggml_cpu_moe_set_fused_gate_up(optimized);
+    ggml_cpu_moe_set_tail_skip(tail_rank);
 
     std::vector<uint8_t> reference(ggml_nbytes(result));
     for (int threads : {1, 2, 4, 8}) {
@@ -200,13 +203,13 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
             for (int k = 0; k < n_ids; ++k) {
                 const int e = ((int32_t *) ids->data)[t*n_ids + k];
                 const auto * column = (const float *) ((const char *) result->data + t*result->nb[2] + k*result->nb[1]);
+                const bool computed = selected[e] && ((int32_t *) mask->data)[e] != 0;
                 bool nonzero = false;
                 for (int i = 0; i < n_out; ++i) {
                     GGML_ASSERT(std::isfinite(column[i]));
-                    GGML_ASSERT(((int32_t *) mask->data)[e] != 0 || column[i] == 0.0f);
                     nonzero |= column[i] != 0.0f;
                 }
-                GGML_ASSERT(((int32_t *) mask->data)[e] == 0 || nonzero);
+                GGML_ASSERT(computed == nonzero);
             }
         }
         if (threads == 1) {
@@ -215,6 +218,7 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
             GGML_ABORT("MOE_COLD output differs: tokens=%d mask=%d optimized=%d threads=%d down=%d", n_tokens, mask_mode, optimized, threads, (int) down_type);
         }
     }
+    ggml_cpu_moe_set_tail_skip(0);
     ggml_free(ctx);
 }
 
@@ -321,11 +325,12 @@ int main() {
         if (optimized && !ggml_cpu_has_avx2()) {
             continue;
         }
-        for (int n_tokens : {1, 3, 9}) {
+        for (int n_tokens : {1, 2, 3, 9}) {
             for (int mask_mode : {0, 1, 2}) {
                 test_moe_cold(n_tokens, mask_mode, optimized, GGML_TYPE_Q5_K);
             }
         }
+        test_moe_cold(3, 0, optimized, GGML_TYPE_Q5_K, 1);
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q4_K);
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q6_K);
         test_moe_cold_ref(GGML_TYPE_Q4_K, 0.0f, optimized);

@@ -1623,6 +1623,18 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        auto ensure_power = [&]() {
+            if (!power) {
+                power = std::make_unique<server_power>(params_base.power_busy_cmd, params_base.power_idle_cmd, params_base.power_idle_delay_ms);
+            }
+        };
+        const char * on_load = std::getenv("LLAMA_POWER_ON_LOAD");
+        const bool power_on_load = on_load && std::strcmp(on_load, "1") == 0;
+        if (power_on_load) {
+            ensure_power();
+            power->busy();
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_sampling_outputs_per_seq_max = output_limits.per_seq;
@@ -2102,6 +2114,11 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
+        ensure_power();
+        if (power_on_load) {
+            power->idle();
+        }
+
         if (!is_resume) {
             return init();
         }
@@ -2130,8 +2147,6 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
-
-        power = std::make_unique<server_power>(params_base.power_busy_cmd, params_base.power_idle_cmd, params_base.power_idle_delay_ms);
 
         metrics.init();
 
@@ -3180,6 +3195,11 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    bool spec_needs_target_checkpoint(size_t n_rollback) const {
+        return ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+              (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
+    }
+
     bool slot_needs_partial_checkpoint(const server_slot & slot) const {
         if (params_base.n_ctx_checkpoints <= 0 || !slot.task) {
             return false;
@@ -4110,10 +4130,7 @@ private:
                 // Keep a fallback checkpoint until the direct tree commit and
                 // selected-row DFlash injection have both succeeded.
                 const bool need_tree_path_ckpt = slot.spec_tree_verify;
-                const bool use_ckpt_tgt =
-                    need_tree_path_ckpt ||
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = need_tree_path_ckpt || spec_needs_target_checkpoint(draft.size());
 
                 const bool use_ckpt_dft =
                    need_tree_path_ckpt ||
@@ -5346,7 +5363,11 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // Only a checkpoint restore replays accepted tokens. The rollback is at most n_draft.
+                common_sampler_ptr smpl_save;
+                if (spec_needs_target_checkpoint(n_draft)) {
+                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                }
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 auto accepted = common_sampler_sample_and_accept_n(
@@ -5359,13 +5380,9 @@ private:
 
                 const uint32_t n_rollback = (uint32_t) (n_draft_eff + 1 - accepted.size());
 
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
-
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                    if (spec_needs_target_checkpoint(n_rollback)) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n",
                                     accepted.size() - 1, n_draft_eff);

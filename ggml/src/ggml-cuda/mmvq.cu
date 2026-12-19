@@ -13,7 +13,7 @@
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
-// fallback is used when the variable is unset. "0" keeps the original kernel.
+// fallback is used when the variable is unset. "0" uses the default launch parameters.
 // Q4_K=2, Q6_K=2 and Q8_0=4 are the 1660 Ti one-token winners.
 static int get_rows_override(const char * name, int fallback, bool allow_two = true) {
     const char * env = std::getenv(name);
@@ -933,23 +933,25 @@ static __global__ void mul_mat_vec_q(
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
-    if (threadIdx.y > 0) {
+    if constexpr (nwarps > 1) {
+        if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                        }
                     }
                 }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
     }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
@@ -1429,17 +1431,30 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 2: {
             constexpr int c_ncols_dst = 2;
             if constexpr (type == GGML_TYPE_Q8_0) {
-                // Default rows/block for ncols=2 is 2; allow 1 or 4.
-                const int rows_override = !ids ? get_q8_0_ncols2_rows_override() : 0;
+                const int requested = !ids ? get_q8_0_ncols2_rows_override() : 0;
+                int rows_override = requested;
+                if (!ids && table_id == MMVQ_PARAMETERS_TURING) {
+                    // Give narrow projections such as Qwen4's 260-row HC down more blocks.
+                    if (requested == 0 && nrows_x <= 512 && ncols_x >= 4096) {
+                        rows_override = 1;
+                    } else if (requested == 0 && ncols_x <= 256) {
+                        rows_override = 4;
+                    }
+                    // The dot loads cover full row groups, even when the stores are masked.
+                    const int rows = rows_override == 1 || rows_override == 4 ? rows_override : mmvq_turing_multi_col_rows(type);
+                    if (nrows_x % rows != 0) {
+                        rows_override = 1;
+                    }
+                }
                 if (rows_override == 1 || rows_override == 4) {
                     const int nwarps = calc_nwarps(type, c_ncols_dst, table_id);
                     const dim3 block_nums((nrows_x + rows_override - 1)/rows_override,
                             nchannels_dst, nsamples_dst);
                     const dim3 block_dims(warp_size, nwarps, 1);
                     static std::atomic<bool> logged{false};
-                    if (!logged.exchange(true)) {
+                    if (requested != 0 && !logged.exchange(true)) {
                         std::fprintf(stderr,
-                                "ggml_cuda: Q8_0 ncols=2 MMVQ rows/block override active: %d (default 2)\n",
+                                "ggml_cuda: Q8_0 ncols=2 MMVQ rows/block override active: %d\n",
                                 rows_override);
                     }
                     if (rows_override == 1) {

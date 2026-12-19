@@ -165,8 +165,13 @@ static bool g_mutable_disabled_cuda_graphs = false;
 static int      g_replan_max        = 0;
 static int      g_replan_min_tokens = 128;
 static int      g_replan_ubatch     = 32;
+// A positive interval switches from prompt counts to cumulative small-graph counts for this request.
+static int      g_replan_decode_interval = 0;
+static bool     g_replan_first = true;
+static float    g_replan_first_margin = 0.0f;
+static float    g_replan_margin = 0.0f;
 static uint32_t g_build_n_tokens    = 0; // tokens of the graph being built (begin_ubatch)
-static uint64_t g_replan_tokens     = 0; // prompt tokens counted since the last replan
+static uint64_t g_replan_tokens     = 0; // tokens counted since the last replan
 static uint64_t g_replan_runs       = 0;
 static uint64_t g_replan_swaps      = 0;
 static float    g_replan_seed_weight = 0.0f; // LLAMA_EXPERT_PROMPT_REPLAN_SEED_WEIGHT: weight of the seed/learned score share
@@ -231,9 +236,11 @@ static uint64_t g_lend_restores = 0;
 static double   g_lend_restore_ms = 0.0;
 static bool     g_build_wide = false; // the graph being built has more tokens than LLAMA_EXPERT_TMAX
 
-// the graph being built counts the router's selections: always for stats and adaptation, prompt graphs for the replan
+// Stats and adaptation count all graphs. A replan on its own counts only the selected graph sizes.
 static bool counting_build() {
-    return g_collect_counts || g_replan_trace || (g_replan_max > 0 && g_build_n_tokens >= (uint32_t) g_replan_ubatch);
+    const bool count = g_replan_decode_interval > 0 ? g_build_n_tokens <= (uint32_t) g_tmax
+                                                  : g_build_n_tokens >= (uint32_t) g_replan_ubatch;
+    return g_collect_counts || (g_replan_trace && g_replan_decode_interval == 0) || (g_replan_max > 0 && count);
 }
 
 static bool lend_partial_requested() {
@@ -1173,7 +1180,7 @@ static void harvest_fixed_counts(layer_tier & L) {
         return e ? (float) atof(e) : 1.0f;
     }();
 
-    if (g_replan_max > 0 && g_replan_tokens > 0) {
+    if (g_replan_max > 0 && g_replan_tokens > 0 && (g_replan_decode_interval == 0 || g_build_n_tokens <= (uint32_t) g_tmax)) {
         L.prompt_counts.resize(n, 0);
         for (int e = 0; e < n; e++) {
             L.prompt_counts[e] += (uint32_t) std::max<int32_t>(0, cnt[e]);
@@ -1667,7 +1674,7 @@ void request_begin() {
     g_request_id++;
     g_request_seen = true;
     if (g_replan_max > 0 || g_replan_trace) {
-        // selections of an earlier request that ended before its first decode graph
+        g_replan_first = true;
         g_replan_tokens = 0;
         clear_prompt_counts();
     }
@@ -2095,7 +2102,8 @@ static std::pair<uintptr_t, uintptr_t> slice_pages(const void * p, size_t size, 
 static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt, restore_writer & out, size_t & bytes,
         std::vector<std::pair<uintptr_t, uintptr_t>> & promoted) {
     ensure_seed_resident(L);
-    // value = the expert's share of the prompt's selections + SEED_WEIGHT x its share of the seed/learned score
+    // Both terms are shares, so the margin is independent of request length.
+    const double margin = g_replan_first ? g_replan_first_margin : g_replan_margin;
     double cnt_sum = 0.0;
     double score_sum = 0.0;
     for (int e = 0; e < L.n_expert; ++e) {
@@ -2122,11 +2130,16 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
             cands.push_back(e);
         }
     }
-    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+    auto better = [&](int a, int b) {
         const double va = value(a);
         const double vb = value(b);
         return va != vb ? va > vb : L.score[a] > L.score[b];
-    });
+    };
+    if (g_replan_decode_interval > 0) {
+        std::partial_sort(cands.begin(), cands.begin() + std::min(g_replan_max, (int) cands.size()), cands.end(), better);
+    } else {
+        std::sort(cands.begin(), cands.end(), better);
+    }
 
     const int limit = std::min({ g_replan_max, (int) victims.size(), (int) cands.size() });
     std::vector<int32_t> next_lut = L.lut_host;
@@ -2135,7 +2148,7 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
         const int slot     = victims[n];
         const int incumbent = L.slot_expert[slot];
         const int expert   = cands[n];
-        if (value(expert) <= value(incumbent)) {
+        if (value(expert) <= value(incumbent) + margin) {
             break;
         }
         for (auto & kv : L.ws) {
@@ -2217,22 +2230,35 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
     if ((g_replan_max <= 0 && !g_replan_trace) || g_layers.empty()) {
         return;
     }
-    if (n_tokens >= (uint32_t) g_replan_ubatch) {
+    const bool decode = g_replan_decode_interval > 0;
+    const uint64_t window = decode && !g_replan_first ? g_replan_decode_interval : g_replan_min_tokens;
+    if (decode) {
+        if (!may_trigger || n_tokens > (uint32_t) g_tmax) {
+            return;
+        }
+        if (g_replan_tokens == 0 || g_replan_tokens < window) {
+            g_replan_tokens += n_tokens;
+            return;
+        }
+    } else if (n_tokens >= (uint32_t) g_replan_ubatch) {
         g_replan_tokens += n_tokens;
         return;
     }
     if (g_replan_tokens == 0 || !may_trigger) {
         return;
     }
-    const uint64_t n_prompt = g_replan_tokens;
-    g_replan_tokens = 0;
-    // the prompt graphs wrote the counts and may still read the hot stores
+    const uint64_t counted = g_replan_tokens;
+    g_replan_tokens = decode ? n_tokens : 0;
+    // Earlier graphs wrote the counts and may still read the hot stores.
     if (sched) {
         ggml_backend_sched_synchronize(sched);
     }
-    if (g_replan_max <= 0 || n_prompt < (uint64_t) g_replan_min_tokens) {
+    if (g_replan_max <= 0 || counted < window) {
         clear_prompt_counts(); // the trace counts the decode from here
         return;
+    }
+    if (decode) {
+        trace_account(); // before the hot set changes
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -2287,13 +2313,18 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
         }
         fixed_invariant_abort(*L, "prompt_replan");
     }
-    clear_prompt_counts();
+    if (!decode) {
+        clear_prompt_counts();
+    }
 
     g_replan_runs++;
     g_replan_swaps += (uint64_t) swaps;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    TIER_LOG("expert_tier: prompt replan after %llu tokens: %d swaps in %zu layers, %.1f MiB %s, %.1f ms\n",
-            (unsigned long long) n_prompt, swaps, changed.size(), bytes/1048576.0, out.staged ? "staged" : "blocking", ms);
+    if (!decode || g_replan_first || swaps > 0) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        TIER_LOG("expert_tier: %s replan after %llu tokens: %d swaps in %zu layers, %.1f MiB %s, %.1f ms\n",
+                decode ? "decode" : "prompt", (unsigned long long) counted, swaps, changed.size(), bytes/1048576.0, out.staged ? "staged" : "blocking", ms);
+    }
+    g_replan_first = false;
 }
 
 // Runs of adjacent partial stores, each cut once it holds a prefetch slot (the largest host expert weight). A run
@@ -2794,6 +2825,12 @@ void init(const llama_model & model) {
     }
     g_replan_max = 0;
     g_replan_tokens = 0;
+    g_replan_first = true;
+    g_replan_min_tokens = 128;
+    g_replan_ubatch = 32;
+    g_replan_decode_interval = 0;
+    g_replan_first_margin = 0.0f;
+    g_replan_margin = 0.0f;
     if (const char * e = getenv("LLAMA_EXPERT_PROMPT_REPLAN")) {
         if (!parse_nonnegative_int(e, g_replan_max)) {
             TIER_LOG("%s: invalid LLAMA_EXPERT_PROMPT_REPLAN='%s'; expected >= 0\n", __func__, e);
@@ -2814,6 +2851,29 @@ void init(const llama_model & model) {
         }
     }
     g_replan_trace = output_env_enabled("LLAMA_EXPERT_PROMPT_REPLAN_TRACE");
+    if (const char * e = getenv("LLAMA_EXPERT_DECODE_REPLAN_INTERVAL")) {
+        if (!parse_nonnegative_int(e, g_replan_decode_interval)) {
+            TIER_LOG("%s: invalid LLAMA_EXPERT_DECODE_REPLAN_INTERVAL='%s'; expected >= 0\n", __func__, e);
+            g_replan_decode_interval = 0;
+        }
+    }
+    if (g_replan_max > 0 && g_replan_decode_interval > 0) {
+        auto margin = [](const char * name, float fallback) {
+            const char * e = getenv(name);
+            float value;
+            if (e && parse_ascii_float(e, value, 0.0f, 1.0f)) {
+                return value;
+            }
+            if (e) {
+                TIER_LOG("expert_tier: invalid %s='%s'; expected 0..1\n", name, e);
+            }
+            return fallback;
+        };
+        g_replan_margin = margin("LLAMA_EXPERT_DECODE_REPLAN_MARGIN", 0.0f);
+        g_replan_first_margin = margin("LLAMA_EXPERT_DECODE_REPLAN_FIRST_MARGIN", g_replan_margin);
+    } else {
+        g_replan_decode_interval = 0;
+    }
     g_replan_pages = 1;
     if (const char * e = getenv("LLAMA_EXPERT_PROMPT_REPLAN_PAGES")) {
         if (!parse_nonnegative_int(e, g_replan_pages) || g_replan_pages > 2) {
@@ -3707,12 +3767,15 @@ void init(const llama_model & model) {
         g_replan_max = 0;
         g_replan_trace = false;
     }
-    if (g_replan_max > 0) {
+    if (g_replan_max > 0 && g_replan_decode_interval > 0) {
+        TIER_LOG("expert_tier: decode replan: up to %d swaps/layer after %d then every %d tokens, graphs <= %d, margins %.5f/%.5f, seed weight %.2f, pages %d\n",
+                g_replan_max, g_replan_min_tokens, g_replan_decode_interval, g_tmax, g_replan_first_margin, g_replan_margin, g_replan_seed_weight, g_replan_pages);
+    } else if (g_replan_max > 0) {
         TIER_LOG("expert_tier: prompt replan: up to %d swaps/layer after prompts of >= %d tokens (graphs of >= %d tokens count), seed weight %.2f, pages %d\n",
                 g_replan_max, g_replan_min_tokens, g_replan_ubatch, g_replan_seed_weight, g_replan_pages);
     }
     if (g_replan_trace) {
-        TIER_LOG("expert_tier: prompt replan trace: every graph counts its selections, decode coverage per request\n");
+        TIER_LOG("expert_tier: replan trace: decode coverage per request\n");
     }
     g_collect_counts = g_adapt || g_W > 0 || stats_enabled || usage_enabled || json_stats_enabled || g_timing_enabled;
     if (g_static_no_sync_requested) {
@@ -3732,7 +3795,7 @@ void init(const llama_model & model) {
         if (blockers.empty()) {
             g_static_no_sync_active = true;
             g_collect_counts = false;
-            TIER_LOG("expert_tier: static no-sync enabled; count collection and post-graph tier updates are disabled\n");
+            TIER_LOG("expert_tier: static no-sync enabled; per-graph tier updates are disabled\n");
         } else {
             TIER_LOG("expert_tier: static no-sync rejected:");
             for (const char * blocker : blockers) {

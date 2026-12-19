@@ -110,6 +110,8 @@ struct server_power::impl {
             }
             if (others == 0) {
                 run(busy_cmd, "busy");
+            } else if (const char * cmd = getenv("LLAMA_POWER_SHARED_BUSY_CMD")) {
+                run(cmd, "shared busy");
             }
         } else {
             if (to_busy == 0) {
@@ -117,6 +119,11 @@ struct server_power::impl {
             }
             if (others == 0) {
                 run(idle_cmd, "idle");
+            } else if (to_busy == 0) {
+                // Release a model-specific setting without putting the other workers into idle.
+                if (const char * cmd = getenv("LLAMA_POWER_SHARED_IDLE_CMD")) {
+                    run(cmd, "shared idle");
+                }
             }
         }
 

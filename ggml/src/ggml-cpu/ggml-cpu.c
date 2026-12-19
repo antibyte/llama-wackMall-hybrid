@@ -2654,7 +2654,6 @@ static void ggml_compute_forward_moe_cold(
     }
 
     if (ith == 0) {
-        memset(dst->data, 0, ggml_nbytes(dst));
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
         ggml_fault_slab_list_reset(GGML_MOE_FAULT_LISTS);
 
@@ -2687,12 +2686,12 @@ static void ggml_compute_forward_moe_cold(
                     cnt[e]++;
                     cnt[n_as]++;
                 }
-                if (cold_mask[e] == 0) {
-                    continue;
-                }
-                n_cold++;
-                if (tail_on && tail_min[e] >= tail_rank) {
-                    n_skipped++;   // dst stays zero for this slot
+                const bool cold = cold_mask[e] != 0;
+                n_cold += cold;
+                if (!cold || (tail_on && tail_min[e] >= tail_rank)) {
+                    // Phase C overwrites each computed (token, slot) column exactly once.
+                    memset((char *) dst->data + t*dst->nb[2] + id*dst->nb[1], 0, n_out*sizeof(float));
+                    n_skipped += cold;
                     continue;
                 }
                 matrix_rows[e*(int64_t)n_ids*n_tokens + matrix_row_counts[e]] = (struct mmid_row_mapping) {id, (int32_t) t};
@@ -2708,6 +2707,9 @@ static void ggml_compute_forward_moe_cold(
         for (int e = 0; e < n_as; e++) {
             col0[e] = coff;
             coff += matrix_row_counts[e];
+            if (matrix_row_counts[e] > 0) {
+                atomic_store_explicit((atomic_int *) atomic_current_chunk[e], nth, memory_order_relaxed);
+            }
         }
         memset(transient_gate_up, 0, (size_t) maxc*sizeof(uint8_t));
         *transient_count = 0;
@@ -2725,12 +2727,6 @@ static void ggml_compute_forward_moe_cold(
                 }
             }
         }
-    }
-
-    // reset phase-A chunk counters
-    for (int e = ith; e < n_as; e += nth) {
-        atomic_int * ctr = (atomic_int *)(atomic_current_chunk + e);
-        *ctr = nth;
     }
 
     ggml_barrier(params->threadpool);
@@ -2762,7 +2758,8 @@ static void ggml_compute_forward_moe_cold(
         const int64_t nr1 = cne1;
 
         int chunk_size = 16;
-        if (nr1 == 1) {
+        // A shared expert in a two-token verify batch also fits in one column tile.
+        if (nr1 == 1 || (n_tokens == 2 && nr1 == 2)) {
             chunk_size = ggml_cpu_moe_get_single_row_chunk();
         }
         const bool disable_chunking = ggml_is_numa();
@@ -2972,8 +2969,9 @@ static void ggml_compute_forward_moe_cold(
     if (ith == 0) {
         // reset phase-C chunk counters
         for (int e = 0; e < n_as; e++) {
-            atomic_int * ctr = (atomic_int *)(atomic_current_chunk + e);
-            *ctr = nth;
+            if (matrix_row_counts[e] > 0) {
+                atomic_store_explicit((atomic_int *) atomic_current_chunk[e], nth, memory_order_relaxed);
+            }
         }
     }
 
@@ -2998,7 +2996,7 @@ static void ggml_compute_forward_moe_cold(
         const int64_t nr1 = cne1;
 
         int chunk_size = 16;
-        if (nr1 == 1) {
+        if (nr1 == 1 || (n_tokens == 2 && nr1 == 2)) {
             chunk_size = ggml_cpu_moe_get_single_row_chunk();
         }
         const bool disable_chunking = ggml_is_numa();
@@ -3036,7 +3034,7 @@ static void ggml_compute_forward_moe_cold(
                                 matrix_rows[cur_a*(int64_t)n_ids*n_tokens + c + r];
                             float * dst_col = (float *) ((char *) dst->data +
                                     rm.i1*dst->nb[1] + (int64_t) rm.i2*dst->nb[2]);
-                            dst_col[j] += results[r];
+                            dst_col[j] = results[r];
                         }
                         c += run;
                     }
@@ -3051,15 +3049,11 @@ static void ggml_compute_forward_moe_cold(
                             if (j + down_prefetch < ir0_end) {
                                 __builtin_prefetch(wd + (j + down_prefetch)*w_down->nb[1], 0, 3);
                             }
-                            float res = 0.0f;
-                            vec_dot_d(n_ff, &res, 0, wd + j*w_down->nb[1], 0, acol, 0, 1);
-                            dst_col[j] += res;
+                            vec_dot_d(n_ff, &dst_col[j], 0, wd + j*w_down->nb[1], 0, acol, 0, 1);
                         }
                     } else {
                         for (int64_t j = ir0_start; j < ir0_end; j++) {
-                            float res = 0.0f;
-                            vec_dot_d(n_ff, &res, 0, wd + j*w_down->nb[1], 0, acol, 0, 1);
-                            dst_col[j] += res;
+                            vec_dot_d(n_ff, &dst_col[j], 0, wd + j*w_down->nb[1], 0, acol, 0, 1);
                         }
                     }
                 }
