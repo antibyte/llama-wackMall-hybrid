@@ -48,7 +48,22 @@ Die Auswahl aus dem Prompt sah auf einem frischen Server mit einem einzelnen 4k-
 
 Ohne Wirkung blieben auch eine laengere Aufwaermphase fuer CUDA-Graphen (2, 4 oder 8 Aufrufe) und eine Gewichtung der Prompt-Zaehlung auf das Ende. Nicht gebaut wurden die Uebertragung nur der gewichteten Summe der CPU-Experten (etwa 1,5 %) und eine mit dem Gather verschmolzene Attention (etwa 2 % bei langem Kontext).
 
-Skripte, Prompts und Ergebnisse liegen lokal unter `benchmark-results/qwen4-lend-20261218/`. `q4.sh` startet einen Lauf, `stress.py` die Anfragefolge, `det.py` den Vergleich gleicher Durchgaenge, `final.log` enthaelt die Abschlussmessung. Fuer agollm waeren `LLAMA_EXPERT_LEND_COMPUTE`, `LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB`, `LLAMA_EXPERT_VRAM_RESERVE_MIB=525`, `LLAMA_SAMPLER_CHANGE_RESERVE`, `LLAMA_BACKEND_GRAPH_EVICT` und `GGML_CUDA_TOPK_RADIX_ORDERED` im Rezept zu setzen.
+## Eingespielt am 2026-12-19
+
+`build-main-sm75` ist aus diesem Stand gebaut. Im agollm-Rezept stehen `LLAMA_EXPERT_LEND_COMPUTE=1`, `LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB=64`, `LLAMA_EXPERT_VRAM_RESERVE_MIB=525`, `LLAMA_SAMPLER_CHANGE_RESERVE=0`, `LLAMA_BACKEND_GRAPH_EVICT=1` und `GGML_CUDA_TOPK_RADIX_ORDERED=1`.
+
+| Qwen4 auf dem Live-Build mit dem Rezept | Ausgabe Tokens/s | Eingabe |
+|---|---:|---:|
+| 3 kurze Prompts x 384 | 39,59 | |
+| Edit, 2 Anfragen x 600 | 43,39 / 49,21 | 225 / 237 Tokens/s |
+| 5 lange Prompts x 384 | 37,08 | 39,14 s fuer 14491 Tokens |
+| 31,8k-Prompt x 384 | 35,52 | 357 Tokens/s |
+
+Alle zehn Ausgaben stimmen mit der Abschlussmessung vom Vortag ueberein. Die VRAM-Spitze lag bei 5622 MiB, einen Speicherfehler gab es nicht.
+
+Vier weitere Rezepte des Live-Builds liefen mit je 200 Tokens auf dem alten und dem neuen Build. Qwen3.5-4B-3D-Coder mit wechselndem Sampler: 64,97 und 64,90 Tokens/s, sechs gleiche Ausgaben. MiniCPM5-15B: 45,80 und 45,06 Tokens/s im Mittel ueber je drei Laeufe, gleiche Ausgaben; Laeufe desselben Builds streuen dort um 4 %. Flint: gleiche Ausgaben. Nanbeige4.3-3B mit wechselndem Sampler: 55,79 und 56,08 Tokens/s ueber je zwei Laeufe. Mit Sampling weichen bei Nanbeige auf beiden Builds einzelne Ausgaben von Lauf zu Lauf ab.
+
+Skripte, Prompts und Ergebnisse liegen lokal unter `benchmark-results/qwen4-lend-20261218/`. `q4.sh` startet einen Lauf, `stress.py` die Anfragefolge, `det.py` den Vergleich gleicher Durchgaenge, `final.log` enthaelt die Abschlussmessung, `deploy/` die Pruefungen vom 2026-12-19.
 
 # Qwen4, Qwen3.6, Clover: MTP-Catch-up nur K/V, Lend mit Warm-Slots, Restore ueber Pinned-Puffer, PLE-Zeilen parallel vom 2026-12-10
 
