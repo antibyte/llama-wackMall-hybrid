@@ -21,6 +21,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1081,6 +1082,11 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
+    }
+    for (const llama_layer & l : layers) {
+        if (l.ffn_gate_up_exps) {
+            ggml_cpu_moe_iq_repack_free(l.ffn_gate_up_exps);
+        }
     }
 }
 

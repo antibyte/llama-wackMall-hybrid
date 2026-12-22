@@ -7,6 +7,7 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
 #include "quants.h"
+#include "iq-repack.h"
 #include "ggml-threading.h"
 #include "unary-ops.h"
 #include "binary-ops.h"
@@ -4683,6 +4684,206 @@ static int ggml_cpu_moe_pipeline_rows(void) {
     return rows;
 }
 
+// GGML_CPU_MOE_IQ_REPACK=1 (default 0, needs GGML_CPU_MOE_PIPELINE): the gate_up rows of IQ1_S, IQ2_* and IQ3_* experts are
+// kept a second time in a wider form that needs no grid lookups (iq-repack.h). The original stays for the device copies.
+// An expert is queued when the CPU computes it for the first time, a helper thread converts it (new memory can wait for the
+// kernel), and the stock dot products serve it until then. Both give the same bits, so the moment of the switch does not
+// show in the output. GGML_CPU_MOE_IQ_REPACK_MIB: at most this much memory (default 8192).
+// The copy belongs to the address of the weights: ggml_cpu_moe_iq_repack_free() before they are freed or changed.
+#define GGML_MOE_IQ_REPACK_MAX   256
+#define GGML_MOE_IQ_REPACK_QUEUE 4096
+
+struct ggml_moe_iq_repack {
+    const char *         data;     // weights, NULL: unused entry
+    enum ggml_type       type;
+    int64_t              n, nr;    // columns, rows per expert
+    size_t               row_size; // of the repacked form
+    char *               rows;
+    atomic_uchar *       state;    // per expert: 0 not used yet, 1 queued, 2 ready, 3 over the budget
+    ggml_iq_repack_dot_t dot;
+};
+
+struct ggml_moe_iq_repack_job {
+    struct ggml_moe_iq_repack * e;
+    int32_t                     expert;
+};
+
+static struct ggml_moe_iq_repack     g_moe_iq_repack[GGML_MOE_IQ_REPACK_MAX];
+static int                           g_moe_iq_repack_n  = 0;
+static atomic_int                    g_moe_iq_repack_on = -1;
+static size_t                        g_moe_iq_repack_left = 0; // bytes of the budget
+// under the critical section: a ring of jobs, the helper lives as long as there are any
+static struct ggml_moe_iq_repack_job g_moe_iq_repack_queue[GGML_MOE_IQ_REPACK_QUEUE];
+static int                           g_moe_iq_repack_head = 0, g_moe_iq_repack_jobs = 0;
+static bool                          g_moe_iq_repack_helper = false;
+static struct ggml_moe_iq_repack *   g_moe_iq_repack_busy   = NULL; // entry the helper works on
+
+void ggml_cpu_moe_set_iq_repack(bool enabled) {
+    atomic_store_explicit(&g_moe_iq_repack_on, enabled, memory_order_relaxed);
+}
+
+static thread_ret_t ggml_cpu_moe_iq_repack_helper(void * arg) {
+    UNUSED(arg);
+    ggml_critical_section_start();
+    while (g_moe_iq_repack_jobs > 0) {
+        const struct ggml_moe_iq_repack_job job = g_moe_iq_repack_queue[g_moe_iq_repack_head];
+        g_moe_iq_repack_head = (g_moe_iq_repack_head + 1) % GGML_MOE_IQ_REPACK_QUEUE;
+        g_moe_iq_repack_jobs--;
+        if (job.e == NULL) {
+            continue; // its weights are gone
+        }
+        g_moe_iq_repack_busy = job.e;
+        ggml_critical_section_end();
+        const struct ggml_moe_iq_repack * e = job.e;
+        const size_t src_row = ggml_row_size(e->type, e->n);
+        const char * src = e->data + (size_t) (job.expert*e->nr)*src_row;
+        char       * dst = e->rows + (size_t) (job.expert*e->nr)*e->row_size;
+        for (int64_t r = 0; r < e->nr; r++) {
+            ggml_iq_repack_row(e->type, src + (size_t) r*src_row, dst + (size_t) r*e->row_size, e->n);
+        }
+        atomic_store_explicit(&e->state[job.expert], 2, memory_order_release);
+        ggml_critical_section_start();
+        g_moe_iq_repack_busy = NULL;
+    }
+    g_moe_iq_repack_helper = false;
+    ggml_critical_section_end();
+    return 0;
+}
+
+// the repacked rows of an expert, NULL: not ready, the first caller queues it
+static const char * ggml_cpu_moe_iq_repack_rows(struct ggml_moe_iq_repack * e, int32_t expert) {
+    unsigned char state = atomic_load_explicit(&e->state[expert], memory_order_acquire);
+    if (state == 0 && atomic_compare_exchange_strong(&e->state[expert], &state, 1)) {
+        const size_t size = (size_t) e->nr*e->row_size;
+        bool start = false;
+        ggml_critical_section_start();
+        if (g_moe_iq_repack_jobs < GGML_MOE_IQ_REPACK_QUEUE && g_moe_iq_repack_left >= size) {
+            g_moe_iq_repack_left -= size;
+            const int tail = (g_moe_iq_repack_head + g_moe_iq_repack_jobs) % GGML_MOE_IQ_REPACK_QUEUE;
+            g_moe_iq_repack_queue[tail] = (struct ggml_moe_iq_repack_job) { e, expert };
+            g_moe_iq_repack_jobs++;
+            start = !g_moe_iq_repack_helper;
+            g_moe_iq_repack_helper = true;
+        } else {
+            // a full queue is asked again
+            atomic_store_explicit(&e->state[expert], g_moe_iq_repack_left >= size ? 0 : 3, memory_order_relaxed);
+        }
+        ggml_critical_section_end();
+        if (start) {
+            ggml_thread_t thread;
+            if (ggml_thread_create(&thread, NULL, ggml_cpu_moe_iq_repack_helper, NULL) == 0) {
+#if defined(_WIN32)
+                CloseHandle(thread);
+#else
+                pthread_detach(thread);
+#endif
+            } else {
+                ggml_cpu_moe_iq_repack_helper(NULL);
+            }
+        }
+    }
+    return state == 2 ? e->rows + (size_t) (expert*e->nr)*e->row_size : NULL;
+}
+
+// waits until the helper has no work left (tests)
+void ggml_cpu_moe_iq_repack_wait(void) {
+    for (;;) {
+        ggml_critical_section_start();
+        const bool idle = !g_moe_iq_repack_helper;
+        ggml_critical_section_end();
+        if (idle) {
+            return;
+        }
+        sched_yield();
+    }
+}
+
+void ggml_cpu_moe_iq_repack_free(const struct ggml_tensor * w) {
+    ggml_critical_section_start();
+    for (int i = 0; i < g_moe_iq_repack_n; i++) {
+        struct ggml_moe_iq_repack * e = &g_moe_iq_repack[i];
+        if (e->data == NULL || e->data != w->data) {
+            continue;
+        }
+        for (int k = 0; k < g_moe_iq_repack_jobs; k++) {
+            struct ggml_moe_iq_repack_job * job = &g_moe_iq_repack_queue[(g_moe_iq_repack_head + k) % GGML_MOE_IQ_REPACK_QUEUE];
+            job->e = job->e == e ? NULL : job->e;
+        }
+        while (g_moe_iq_repack_busy == e) {
+            ggml_critical_section_end();
+            sched_yield();
+            ggml_critical_section_start();
+        }
+        for (int64_t x = 0; x < w->ne[2]; x++) {
+            const int state = atomic_load(&e->state[x]);
+            g_moe_iq_repack_left += state == 1 || state == 2 ? (size_t) e->nr*e->row_size : 0;
+        }
+        free(e->rows);
+        free(e->state);
+        e->data = NULL;
+    }
+    ggml_critical_section_end();
+}
+
+// the entry of the expert weights w, NULL: off, no such form or no memory
+static struct ggml_moe_iq_repack * ggml_cpu_moe_iq_repack_get(const struct ggml_tensor * w) {
+    int on = atomic_load_explicit(&g_moe_iq_repack_on, memory_order_relaxed);
+    if (on < 0) {
+        const char * env = getenv("GGML_CPU_MOE_IQ_REPACK");
+        on = env != NULL && atoi(env) != 0;
+        atomic_store_explicit(&g_moe_iq_repack_on, on, memory_order_relaxed);
+    }
+    const size_t row_size = on ? ggml_iq_repack_row_size(w->type, w->ne[0]) : 0;
+    if (row_size == 0 || w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->nb[2] != (size_t) w->ne[1]*w->nb[1]) {
+        return NULL;
+    }
+    struct ggml_moe_iq_repack * res   = NULL;
+    struct ggml_moe_iq_repack * empty = NULL;
+    ggml_critical_section_start();
+    static bool budget_read = false;
+    if (!budget_read) {
+        budget_read = true;
+        const char * env = getenv("GGML_CPU_MOE_IQ_REPACK_MIB");
+        g_moe_iq_repack_left += (size_t) (env != NULL ? MAX(atoi(env), 0) : 8192) << 20;
+    }
+    for (int i = 0; i < g_moe_iq_repack_n && res == NULL; i++) {
+        struct ggml_moe_iq_repack * e = &g_moe_iq_repack[i];
+        if (e->data == w->data) {
+            res = e;
+        } else if (e->data == NULL) {
+            empty = e;
+        }
+    }
+    if (res == NULL && empty == NULL && g_moe_iq_repack_n < GGML_MOE_IQ_REPACK_MAX) {
+        empty = &g_moe_iq_repack[g_moe_iq_repack_n];
+    }
+    if (res == NULL && empty != NULL) {
+        // the pages get memory when their experts are converted
+        struct ggml_moe_iq_repack e = { w->data, w->type, w->ne[0], w->ne[1], row_size, NULL, NULL, ggml_iq_repack_dot(w->type) };
+        const size_t size = GGML_PAD(row_size*(size_t) (w->ne[1]*w->ne[2]), 2u << 20);
+#if defined(_WIN32)
+        e.rows = malloc(size);
+#else
+        void * p = NULL;
+        e.rows = posix_memalign(&p, 2u << 20, size) == 0 ? p : NULL;
+#endif
+        e.state = calloc((size_t) w->ne[2], sizeof(atomic_uchar));
+        if (e.rows != NULL && e.state != NULL) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            madvise(e.rows, size, MADV_HUGEPAGE);
+#endif
+            res  = empty;
+            *res = e;
+            g_moe_iq_repack_n = MAX(g_moe_iq_repack_n, (int) (res - g_moe_iq_repack) + 1);
+        } else {
+            free(e.rows);
+            free(e.state);
+        }
+    }
+    ggml_critical_section_end();
+    return res;
+}
+
 #define GGML_MOE_PIPE_MAX_SLOTS 16
 #define GGML_MOE_PIPE_ACT_CHUNK 128
 
@@ -4690,6 +4891,24 @@ struct ggml_moe_pipe_ctr {
     atomic_int v;
     char pad[CACHE_LINE_SIZE - sizeof(atomic_int)];
 };
+
+// gate_up rows [r0, r1) of an expert
+static void ggml_cpu_moe_pipe_gate_up(const struct ggml_tensor * w, struct ggml_moe_iq_repack * rp, int32_t expert,
+        int64_t r0, int64_t r1, const void * x, float * out) {
+    const int n = (int) w->ne[0];
+    const char * wide = rp != NULL ? ggml_cpu_moe_iq_repack_rows(rp, expert) : NULL;
+    if (wide != NULL) {
+        for (int64_t r = r0; r < r1; r++) {
+            rp->dot(n, &out[r], wide + (size_t) r*rp->row_size, x);
+        }
+        return;
+    }
+    const char * src = (const char *) w->data + expert*w->nb[2];
+    ggml_vec_dot_t const dot = type_traits_cpu[w->type].vec_dot;
+    for (int64_t r = r0; r < r1; r++) {
+        dot(n, &out[r], 0, src + r*w->nb[1], 0, x, 0, 1);
+    }
+}
 
 static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, const int node_n, const struct ggml_compute_params * params) {
     struct ggml_tensor * mm_gu = cgraph->nodes[node_n];
@@ -4750,8 +4969,8 @@ static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, con
     }
     const enum ggml_type t_gu = w_gu->type, t_dn = w_dn->type;
     const enum ggml_type vt_gu = type_traits_cpu[t_gu].vec_dot_type, vt_dn = type_traits_cpu[t_dn].vec_dot_type;
-    ggml_vec_dot_t const dot_gu = type_traits_cpu[t_gu].vec_dot, dot_dn = type_traits_cpu[t_dn].vec_dot;
-    if (dot_gu == NULL || dot_dn == NULL || type_traits_cpu[vt_gu].from_float == NULL || type_traits_cpu[vt_dn].from_float == NULL ||
+    ggml_vec_dot_t const dot_dn = type_traits_cpu[t_dn].vec_dot;
+    if (type_traits_cpu[t_gu].vec_dot == NULL || dot_dn == NULL || type_traits_cpu[vt_gu].from_float == NULL || type_traits_cpu[vt_dn].from_float == NULL ||
             w_gu->nb[0] != ggml_type_size(t_gu) || w_dn->nb[0] != ggml_type_size(t_dn) ||
             GGML_MOE_PIPE_ACT_CHUNK % ggml_blck_size(vt_dn) != 0 || x->ne[0] % ggml_blck_size(vt_gu) != 0 ||
             type_traits_cpu[t_gu].nrows != 1 || type_traits_cpu[t_dn].nrows != 1) {
@@ -4764,6 +4983,7 @@ static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, con
     char * xq = incr_ptr_aligned(&wcur, xq_size, CACHE_LINE_SIZE);
     char * hq = incr_ptr_aligned(&wcur, hq_row*n_slots, CACHE_LINE_SIZE);
     struct ggml_moe_pipe_ctr * ctr = incr_ptr_aligned(&wcur, sizeof(struct ggml_moe_pipe_ctr)*5*GGML_MOE_PIPE_MAX_SLOTS, CACHE_LINE_SIZE);
+    struct ggml_moe_iq_repack ** rp_shared = incr_ptr_aligned(&wcur, CACHE_LINE_SIZE, CACHE_LINE_SIZE);
     if (params->wsize < (size_t) ((char *) wcur - (char *) params->wdata)) {
         return 0;
     }
@@ -4785,8 +5005,10 @@ static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, con
         for (int s = 0; s < 5*GGML_MOE_PIPE_MAX_SLOTS; s++) {
             atomic_store_explicit(&ctr[s].v, 0, memory_order_relaxed);
         }
+        *rp_shared = ggml_cpu_moe_iq_repack_get(w_gu);
     }
     ggml_barrier(params->threadpool);
+    struct ggml_moe_iq_repack * rp = *rp_shared;
 
     float s1, s2, s3, s4;
     memcpy(&s1, n[1]->op_params, sizeof(float));
@@ -4805,14 +5027,11 @@ static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, con
             if (eid[s] < 0) {
                 continue;
             }
-            const char * w = (const char *) w_gu->data + eid[s]*w_gu->nb[2];
             float * out = (float *) ((char *) mm_gu->data + s*mm_gu->nb[1]);
             int c;
             while ((c = atomic_fetch_add_explicit(&gu_next[s].v, 1, memory_order_relaxed)) < nch_gu) {
                 const int64_t r0 = (int64_t) c*rows, r1 = MIN(r0 + rows, nr_gu);
-                for (int64_t r = r0; r < r1; r++) {
-                    dot_gu((int) x->ne[0], &out[r], 0, w + r*w_gu->nb[1], 0, xq, 0, 1);
-                }
+                ggml_cpu_moe_pipe_gate_up(w_gu, rp, eid[s], r0, r1, xq, out);
                 atomic_fetch_add_explicit(&gu_done[s].v, (int) (r1 - r0), memory_order_release);
             }
         }
@@ -4838,12 +5057,9 @@ static int ggml_cpu_try_fuse_moe_pipeline(const struct ggml_cgraph * cgraph, con
                 if (cg >= nch_gu) {
                     continue;
                 }
-                const char * wg = (const char *) w_gu->data + eid[t]*w_gu->nb[2];
                 float * og = (float *) ((char *) mm_gu->data + t*mm_gu->nb[1]);
                 const int64_t r0 = (int64_t) cg*rows, r1 = MIN(r0 + rows, nr_gu);
-                for (int64_t r = r0; r < r1; r++) {
-                    dot_gu((int) x->ne[0], &og[r], 0, wg + r*w_gu->nb[1], 0, xq, 0, 1);
-                }
+                ggml_cpu_moe_pipe_gate_up(w_gu, rp, eid[t], r0, r1, xq, og);
                 atomic_fetch_add_explicit(&gu_done[t].v, (int) (r1 - r0), memory_order_release);
                 helped = true;
             }

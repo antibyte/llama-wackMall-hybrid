@@ -3995,6 +3995,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.expert_generation =*/ llama_expert_tier::graph_generation(),
     };
 }
 
@@ -5196,6 +5197,7 @@ llama_context * llama_init_from_model(
                 ggml_backend_sched_compute_release(ctx->get_sched(), false);
             }
             llama_expert_tier::init(*model);
+            llama_expert_tier::init_kv_layers(*model);
         }
         return ctx;
     } catch (const std::exception & err) {

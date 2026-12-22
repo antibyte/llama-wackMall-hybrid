@@ -1,3 +1,49 @@
+# Inkling 2 Mini: ganze Schichten im freien KV-Speicher, umgepackte IQ-Gewichte vom 2026-12-22
+
+Ryzen 7 4800H, GTX 1660 Ti, Profil Balanced ohne CPU-Turbo, 56k Kontext, greedy, je Lauf ein eigener Server. "Live" ist `workers/llama-vk` (fork `ead782c63`) mit dem bisherigen Rezept, "Neu" dieser Stand mit den Schaltern unten.
+
+| Fall, Ausgabe in Tokens/s | Live | Neu | Aenderung |
+|---|---:|---:|---:|
+| 3 kurze Prompts x 250 | 16,74 / 16,77 | 25,82 / 25,71 | +54 % |
+| 5k Tokens Eingabe, 300 Ausgabe | 16,05 / 16,29 | 24,84 / 25,02 | +54 % |
+| 52k Tokens Eingabe, 211 / 271 Ausgabe | 15,14 | 17,33 | +14 % |
+| Caveling 2 Mini, 2 kurze Prompts x 200 | 17,28 | 24,71 | +43 % |
+| Swift Inkling 2 Mini, 2 kurze Prompts x 200 | 17,24 | 24,63 | +43 % |
+| Profil Performance mit Turbo, 5k Eingabe, 300 Ausgabe | 18,08 | 25,00 | +38 % |
+
+Die letzte Zeile entspricht dem Betrieb in agollm (Caveling 24,1, Swift 23,8). Der Turbo hilft nur dem alten Stand, der neue haengt am RAM. In den kurzen Laeufen von Caveling und Swift steckt die Umwandlung der Gewichte noch mit drin.
+
+Die Eingabe bleibt gleich schnell (5k: 265 gegen 262, 52k: 236 gegen 235 Tokens/s). Der Hoechstwert des Grafikspeichers liegt bei 5617 bis 5647 MiB, vorher 5573 bis 5719.
+
+## Woher der Gewinn kommt
+
+Ein Token besteht aus 48 Schichtdurchlaeufen, die Schichten 6 bis 17 laufen dreimal. Vorher rechnete die CPU 33 davon (etwa 32 ms), jetzt 21 (17 ms). Die GPU braucht 18 ms, das Starten 2 ms.
+
+- **`LLAMA_EXPERT_LEND_KV_LAYERS=14,12,6,16`** (mit `LLAMA_EXPERT_LEND_KV=1`): Der KV-Speicher fuer 56k Kontext belegt 1792 MiB, benutzt wird meist nur der Anfang. Die Experten der genannten Schichten liegen komplett im freien Teil, die erste Schicht in den hoechsten Zellen. Waechst der Kontext hinein, geht die Schicht zurueck auf die CPU, wird er kuerzer, kommt sie wieder (60 bis 70 ms je Schicht). Die Grenzen liegen bei 8k, 20k, 33k und 45k Zellen. Kommt oder geht eine Schicht, wird der Graph neu gebaut (`graph_generation`).
+- **`GGML_CPU_MOE_IQ_REPACK=1`**: Die IQ-Formate schlagen je 4 oder 8 Gewichte in einem Gitter nach. Das lastet Zen 2 voll aus, waehrend der RAM wartet. Eine zweite Fassung der Gate/Up-Zeilen speichert jedes Gewicht einzeln (IQ3 4 Bit, IQ2 3 Bit, IQ1 2 Bit). Ein Experte braucht damit 55 bis 73 statt 85 bis 180 us, die CPU liest jetzt mit rund 38 GB/s, also am RAM-Limit. Das Ergebnis ist bitgleich.
+- **8 statt 16 Threads**: Mit den umgepackten Gewichten bremst SMT (24,4 gegen 26,2 Tokens/s).
+- **Andere feste Schichten** (7, 8, 11, 13, 17 statt 7, 9, 10, 12, 15): Die alten waren die teuersten auf der CPU, das gilt nicht mehr. Die neue Auswahl laesst die kleineren Schichten fuer den KV-Speicher uebrig (+3,7 %).
+
+Die Umwandlung macht ein Hilfsthread, bis dahin rechnet die Standardroutine. In der ersten Fassung wandelten die Rechenthreads selbst um. Nach einem 52k-Prompt war der freie RAM zerstueckelt, der Kernel raeumte fuer jede grosse Speicherseite auf, und der naechste Chat lief nur mit 14,7 bis 21 Tokens/s. Mit dem Helfer sind es im selben Fall 24 bis 26. Die Kopie belegt hoechstens 5,2 GiB RAM (alle 19 nicht festen Schichten umgewandelt).
+
+## Verworfen
+
+| Variante | Ergebnis |
+|---|---|
+| Sechste feste Schicht im Speicher des Rechenpuffers | +4 % bei kurzem Kontext, Eingaben von 32 bis 511 Tokens scheitern dann an 284 MiB fuer ihren eigenen Puffer |
+| Kalte Experten dieser Eingaben auf der CPU | 161 Tokens 5,4 statt 2,8 s |
+| Kleine Schichten fest (6, 7, 12, 14, 16) | nur drei Schichten passen in den KV-Speicher, 24,2 Tokens/s |
+| `down`-Gewichte in grosse Speicherseiten kopieren | 34,9 statt 36,8 us je Experte, das waeren 0,8 % fuer 2 bis 3 GB RAM |
+
+## Geprueft
+
+- Verliehene Schichten gegen dieselben neun Schichten fest belegt (8k Kontext): 3 x 400 Tokens identisch.
+- Kontext waechst in einem Chat auf 35k, schrumpft und kommt aus dem Prompt-Cache zurueck: Kennwoerter aus allen Abschnitten gefunden, auch aus Zellen, die vorher eine Schicht belegte. Kein Unterschied zwischen Kopie und Original (`LLAMA_EXPERT_LEND_VERIFY=1`), Tool-Aufruf und Tool-Ergebnis in Ordnung. 52k Tokens am Stueck ebenso.
+- `test-moe-iq-repack` (neu): 2000 Zufallszeilen je Typ und der ganze Ablauf mit 2 und 8 Threads bitgleich zur Standardroutine, auch waehrend der Umwandlung. Er prueft auch, dass die Kopie wirklich benutzt wird.
+- Qwen4 nutzt dieselbe Expertenverwaltung: gleiche Texte, 49,6 / 50,0 gegen 48,2 / 48,0 Tokens/s.
+- Unit-Tests: sechs von 68 scheitern, dieselben wie im Live-Build `8ca72100f` (fehlende Modell- und Vokabulardateien, `jinja2`, `test-quantize-fns`). `test-backend-ops` nur fuer `MUL_MAT_ID` auf CUDA, `test-llama-archs` und `test-quantize-perf` nicht gelaufen.
+- Eingespielt in `workers/llama-vk` und ueber agollm geprueft (alle drei Modelle, je zwei Texte, ein Bild, ein Tool-Aufruf): 22,3 bis 26,5 Tokens/s, neben den uebrigen Diensten bleiben 14,4 GB RAM nutzbar.
+
 # CPU-Experten: Zwei-Token-Kernel und Pipeline vom 2026-12-22
 
 Rechner, Modell und Rezept wie in der Runde vom 2026-12-21 (Profil Balanced, ohne CPU-Turbo, 64k Kontext, je Lauf ein eigener Server). "Live" ist `build-main-sm75` vor dieser Runde, "Neu" dieser Stand mit `LLAMA_EXPERT_CPU_PIPELINE=1`.

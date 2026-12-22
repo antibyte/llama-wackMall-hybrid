@@ -140,6 +140,10 @@ extern "C" {
     // hand every cold expert from gate/up over activation to down by itself, without barriers in between
     GGML_BACKEND_API void ggml_cpu_moe_set_expert_pipeline(bool enabled);
     GGML_BACKEND_API bool ggml_cpu_moe_get_expert_pipeline(void);
+    // GGML_CPU_MOE_IQ_REPACK: see ggml_cpu_moe_iq_repack_get in ggml-cpu.c. free: call before the memory of w goes away
+    GGML_BACKEND_API void ggml_cpu_moe_set_iq_repack(bool enabled);
+    GGML_BACKEND_API void ggml_cpu_moe_iq_repack_free(const struct ggml_tensor * w);
+    GGML_BACKEND_API void ggml_cpu_moe_iq_repack_wait(void); // until every queued expert is converted
     GGML_BACKEND_API void ggml_cpu_moe_set_down_prefetch(int rows);
     GGML_BACKEND_API int  ggml_cpu_moe_get_down_prefetch(void);
     GGML_BACKEND_API void ggml_cpu_moe_set_reuse_rows(bool enabled);

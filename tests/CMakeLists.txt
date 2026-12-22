@@ -330,6 +330,14 @@ target_link_libraries(test-moe-multi-row PRIVATE ggml)
 target_compile_features(test-moe-multi-row PRIVATE cxx_std_17)
 llama_test(test-moe-multi-row)
 
+add_executable(test-moe-iq-repack
+    test-moe-iq-repack.cpp
+)
+target_include_directories(test-moe-iq-repack PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+target_link_libraries(test-moe-iq-repack PRIVATE ggml)
+target_compile_features(test-moe-iq-repack PRIVATE cxx_std_17)
+llama_test(test-moe-iq-repack)
+
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp)

@@ -824,6 +824,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    uint64_t expert_generation = 0; // llama_expert_tier::graph_generation()
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -892,6 +894,7 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             (cparams.tree_parent_ids != nullptr) == (other.cparams.tree_parent_ids != nullptr) &&
             dflash == other.dflash &&
+            expert_generation == other.expert_generation &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&

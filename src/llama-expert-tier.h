@@ -95,6 +95,10 @@ struct llama_model;
 //   LLAMA_EXPERT_LEND_KV_MIN_CELLS - cells that are never lent (default 4096)
 //   LLAMA_EXPERT_LEND_KV_MARGIN - free cells a replan leaves above the used ones (default 1024)
 //   LLAMA_EXPERT_LEND_KV_FILL - empty slots a replan fills per layer (default 4)
+//   LLAMA_EXPERT_LEND_KV_LAYERS - a,b,..: with LLAMA_EXPERT_LEND_KV and LLAMA_EXPERT_HOT_SET: physical layers whose
+//                          experts all lie in the free KV memory, the first one in the highest cells. A layer goes back
+//                          to the CPU when the context grows into its cells, and returns before a graph at or below
+//                          LLAMA_EXPERT_TMAX when they are free again (default: none, no replan needed)
 //   LLAMA_EXPERT_LEND_RESTORE_STAGED - 1: restore lent regions through two pinned staging
 //                                      buffers on their own stream (default 0: one blocking
 //                                      copy per expert slice)
@@ -190,6 +194,12 @@ void configure_request_scoped(bool enabled);
 // call once after the model tensors are loaded; no-op unless configured by
 // common.cpp or an explicit LLAMA_EXPERT_* environment control is present
 void init(const llama_model & model);
+
+// LLAMA_EXPERT_LEND_KV_LAYERS: call after init, once the KV cache exists
+void init_kv_layers(const llama_model & model);
+
+// changes when a layer enters or leaves the free KV memory: graphs built before have another topology
+uint64_t graph_generation();
 
 // lends the memory of fully pinned hot-set layers (and with LLAMA_EXPERT_LEND_PARTIAL of partial
 // stores) to the scheduler's prefill expert prefetch

@@ -74,6 +74,7 @@ struct store {
     bool is_down  = false;
     bool counts_wide = false; // last harvest came from a >TMAX (prefill) graph
     bool full     = false; // every expert pinned (static hot set): no cold part at all
+    bool away     = false; // LLAMA_EXPERT_LEND_KV_LAYERS: the KV cache uses this memory now, the CPU has the layer
     size_t lend_bytes = SIZE_MAX; // leading bytes of w_hot inside its lend region (LLAMA_EXPERT_LEND_KV: the rest is KV memory)
     size_t own_bytes  = 0;        // LLAMA_EXPERT_LEND_KV: leading bytes of w_hot the tier holds now
 };
@@ -283,6 +284,18 @@ static uint32_t                          g_kv_min_cells = 4096; // LLAMA_EXPERT_
 static uint32_t                          g_kv_margin    = 1024; // LLAMA_EXPERT_LEND_KV_MARGIN: free cells kept above the used ones
 static int                               g_kv_fill      = 4;    // LLAMA_EXPERT_LEND_KV_FILL: experts per layer and replan
 static uint64_t                          g_kv_taken = 0, g_kv_given = 0, g_kv_filled = 0;
+
+// LLAMA_EXPERT_LEND_KV_LAYERS: whole layers in the free KV memory, on top of the pinned ones of LLAMA_EXPERT_HOT_SET.
+// Their address ranges stay mapped, but a layer that comes or goes changes the graph (graph_generation).
+struct kv_layer {
+    int                  il = -1;         // physical layer
+    uint32_t             first_cell = 0;  // lowest cell in its chunks
+    bool                 resident = false;
+    std::vector<size_t>  chunks;          // of the KV buffer
+    std::vector<std::pair<store *, const ggml_tensor *>> stores; // store, host weight
+};
+static std::vector<kv_layer>             g_kv_layers;   // highest cells first
+static uint64_t                          g_graph_generation = 0;
 
 static bool lend_partial_requested() {
     static const bool v = [] {
@@ -2477,9 +2490,100 @@ static void kv_reopen() {
     }
 }
 
+uint64_t graph_generation() {
+    return g_graph_generation;
+}
+
+static bool kv_layers_requested() {
+    const char * e = getenv("LLAMA_EXPERT_LEND_KV_LAYERS");
+    return e && e[0];
+}
+
+static void read_kv_lend_env() {
+    const auto env_u32 = [](const char * name, uint32_t def) {
+        int v = 0;
+        return parse_nonnegative_int(getenv(name), v) ? (uint32_t) v : def;
+    };
+    g_kv_min_cells = env_u32("LLAMA_EXPERT_LEND_KV_MIN_CELLS", 4096);
+    g_kv_margin    = env_u32("LLAMA_EXPERT_LEND_KV_MARGIN", 1024);
+    g_kv_fill      = (int) env_u32("LLAMA_EXPERT_LEND_KV_FILL", 4);
+}
+
+// the context grows to n_cells: the layers that lie there leave the device
+static void kv_layers_take_back(uint32_t n_cells) {
+    bool synced = false;
+    for (kv_layer & l : g_kv_layers) {
+        if (!l.resident || l.first_cell >= n_cells) {
+            continue;
+        }
+        if (!synced) {
+            // graphs of any context may still read the weights
+            g_chunked->synchronize(ggml_backend_buffer_get_type(g_kv.buf));
+            synced = true;
+        }
+        for (size_t c : l.chunks) {
+            g_chunked->zero(g_kv.buf, c, 1);
+            g_kv.lent[c] = 0;
+        }
+        for (auto & [s, w] : l.stores) {
+            s->away = true;
+        }
+        l.resident = false;
+        g_kv_taken += l.chunks.size();
+        g_graph_generation++;
+        TIER_LOG("expert_tier: layer %d leaves the KV memory, the context needs %u cells\n", l.il, n_cells);
+    }
+}
+
+// uploads the layers whose cells are free (again)
+static void kv_layers_fill() {
+    if (!g_kv.owner) {
+        return;
+    }
+    const uint32_t limit = std::max(g_kv_min_cells, std::min(g_kv.used + g_kv_margin, g_kv.n_cells));
+    for (kv_layer & l : g_kv_layers) {
+        if (l.resident || l.first_cell < limit) {
+            continue;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        // the last graph may still write these cells
+        g_chunked->synchronize(ggml_backend_buffer_get_type(g_kv.buf));
+        restore_writer out;
+        out.staged = lend_restore_staged_requested() && restore_stager_ready(l.stores[0].first->w_hot->buffer);
+        size_t bytes = 0;
+        for (auto & [s, w] : l.stores) {
+            out.write(s->w_hot, w->data, 0, ggml_nbytes(w));
+            bytes += ggml_nbytes(w);
+        }
+        out.finish();
+        size_t n_bad = 0;
+        for (auto & [s, w] : l.stores) {
+            s->away = false;
+            if (lend_verify_requested()) {
+                std::vector<char> got(ggml_nbytes(w));
+                ggml_backend_tensor_get(s->w_hot, got.data(), 0, got.size());
+                n_bad += memcmp(got.data(), w->data, got.size()) != 0;
+            }
+        }
+        for (size_t c : l.chunks) {
+            g_kv.lent[c] = 1;
+        }
+        l.resident = true;
+        g_kv_given += l.chunks.size();
+        g_graph_generation++;
+        TIER_LOG("expert_tier: layer %d enters the free KV memory above cell %u, %.1f MiB in %.1f ms%s\n", l.il, l.first_cell,
+                bytes/1048576.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                n_bad > 0 ? ", MISMATCH" : "");
+    }
+}
+
 ggml_backend_buffer_t kv_alloc(const void * owner, ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t n_cells) {
     const char * env = getenv("LLAMA_EXPERT_LEND_KV");
-    if (!env || atoi(env) == 0 || g_kv.owner || !g_layers.empty() || (!g_configured_enabled && !explicitly_requested_by_env())) {
+    if (!env || atoi(env) == 0 || g_kv.owner || (!g_configured_enabled && !explicitly_requested_by_env())) {
+        return nullptr;
+    }
+    // slots are fitted after the KV cache exists, whole layers join a hot set that was pinned before it
+    if (kv_layers_requested() ? !g_hot_set_mode || !g_kv_layers.empty() : !g_layers.empty()) {
         return nullptr;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
@@ -2539,11 +2643,13 @@ void kv_use(const void * owner, uint32_t n_cells) {
         g_kv.limit = n_cells;
         kv_take_back();
     }
+    kv_layers_take_back(n_cells);
     GGML_ASSERT((g_kv_held == 0 || g_kv_chunks[g_kv_held - 1].first_cell >= n_cells) && "the expert tier holds KV cells in use");
 }
 
 bool kv_clear(const void * owner, ggml_backend_buffer_t buf) {
-    if (!g_kv.owner || g_kv.owner != owner || g_kv.buf != buf || g_kv_held == 0) {
+    if (!g_kv.owner || g_kv.owner != owner || g_kv.buf != buf ||
+            std::find(g_kv.lent.begin(), g_kv.lent.end(), 1) == g_kv.lent.end()) {
         return false;
     }
     for (size_t c = 0; c < g_kv.lent.size();) {
@@ -3218,11 +3324,14 @@ static void note_store_read(const store & s) {
 
 void begin_ubatch(uint32_t n_tokens, bool mtp) {
     g_build_n_tokens = n_tokens;
+    const bool wide = n_tokens > (uint32_t) g_tmax;
+    if (!wide) {
+        kv_layers_fill();
+    }
     // full-layer lending (LLAMA_EXPERT_HOT_SET) keeps its split-time hand-back unchanged
     if (!lend_partial_requested()) {
         return;
     }
-    const bool wide = n_tokens > (uint32_t) g_tmax;
     if (wide) {
         finish_uploads(true); // the stores may be lent now
     }
@@ -4031,13 +4140,7 @@ void init(const llama_model & model) {
     kv_plan plan;
     bool kv_mode = false;
     if (g_kv.owner) {
-        const auto env_u32 = [](const char * name, uint32_t def) {
-            int v = 0;
-            return parse_nonnegative_int(getenv(name), v) ? (uint32_t) v : def;
-        };
-        g_kv_min_cells = env_u32("LLAMA_EXPERT_LEND_KV_MIN_CELLS", 4096);
-        g_kv_margin    = env_u32("LLAMA_EXPERT_LEND_KV_MARGIN", 1024);
-        g_kv_fill      = (int) env_u32("LLAMA_EXPERT_LEND_KV_FILL", 4);
+        read_kv_lend_env();
         g_kv.limit     = std::max(g_kv_min_cells, g_kv.used);
         if (g_adapt || g_W > 0 || g_variable_placement || g_hot_set_mode || !lend_partial_requested() ||
                 g_replan_max <= 0 || g_replan_decode_interval <= 0 || ggml_backend_buffer_get_type(g_kv.buf) != buft_gpu) {
@@ -4647,6 +4750,99 @@ static void lock_cold_experts(double gib) {
 #endif
 }
 
+void init_kv_layers(const llama_model & model) {
+    if (!kv_layers_requested() || !g_kv.owner || !g_hot_set_mode || g_layers.empty() || !g_kv_layers.empty()) {
+        return;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(g_kv.buf);
+    if (!g_buf_gpu || ggml_backend_buffer_get_type(g_buf_gpu) != buft) {
+        return;
+    }
+    read_kv_lend_env();
+    const size_t cs    = g_chunked->chunk_size(buft);
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+
+    std::vector<size_t> order; // free chunks, highest cells first
+    for (size_t c = 0; c < g_kv.first_cell.size(); ++c) {
+        if (g_kv.first_cell[c] != UINT32_MAX && g_kv.first_cell[c] >= g_kv_min_cells) {
+            order.push_back(c);
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [](size_t a, size_t b) { return g_kv.first_cell[a] > g_kv.first_cell[b]; });
+
+    struct item { ggml_tensor * w; size_t off; };
+    std::vector<std::vector<item>>      items;
+    std::vector<ggml_backend_chunk_ref> refs;
+    size_t next = 0;
+    std::istringstream list(getenv("LLAMA_EXPERT_LEND_KV_LAYERS"));
+    std::string field;
+    while (std::getline(list, field, ',')) {
+        int phys = -1;
+        if (!parse_nonnegative_int(field.c_str(), phys)) {
+            TIER_LOG("%s: invalid layer '%s' in LLAMA_EXPERT_LEND_KV_LAYERS\n", __func__, field.c_str());
+            break;
+        }
+        std::vector<item> it;
+        size_t size = 0;
+        for (int il = 0; il < (int) model.layers.size(); ++il) {
+            const llama_layer & l = model.layers[il];
+            for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+                if ((int) model.hparams.loop_layer(il) == phys && w && ggml_backend_buffer_is_host(w->buffer) &&
+                        tier_canon(w) == w && w->ne[3] == 1 && g_stores.find(w) == g_stores.end()) {
+                    size = GGML_PAD(size, align);
+                    it.push_back({w, refs.size()*cs + size});
+                    size += ggml_backend_buft_get_alloc_size(buft, w);
+                }
+            }
+        }
+        const size_t n = (size + cs - 1)/cs;
+        if (it.empty()) {
+            TIER_LOG("%s: layer %d has no expert weights on the host or is pinned already\n", __func__, phys);
+            continue;
+        }
+        if (next + n > order.size()) {
+            TIER_LOG("%s: layer %d needs %.0f MiB, %.0f MiB of the KV cache are left\n", __func__, phys,
+                    n*cs/1048576.0, (order.size() - next)*cs/1048576.0);
+            break;
+        }
+        kv_layer kl;
+        kl.il = phys;
+        for (size_t i = 0; i < n; ++i) {
+            kl.chunks.push_back(order[next + i]);
+            refs.push_back({g_kv.buf, order[next + i]});
+        }
+        next += n;
+        kl.first_cell = g_kv.first_cell[kl.chunks.back()];
+        g_kv_layers.push_back(std::move(kl));
+        items.push_back(std::move(it));
+    }
+    if (g_kv_layers.empty()) {
+        return;
+    }
+    ggml_backend_buffer_t window = g_chunked->alias(buft, refs.data(), refs.size());
+    if (!window) {
+        TIER_LOG("%s: cannot map the layers into the KV memory\n", __func__);
+        g_kv_layers.clear();
+        return;
+    }
+    ggml_backend_buffer_set_usage(window, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    // both live as long as the process, like the other stores
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead()*4*g_kv_layers.size(), nullptr, true });
+    for (size_t i = 0; i < g_kv_layers.size(); ++i) {
+        for (const item & it : items[i]) {
+            store s;
+            s.w_hot = ggml_new_tensor_3d(ctx, it.w->type, it.w->ne[0], it.w->ne[1], it.w->ne[2]);
+            s.il    = g_kv_layers[i].il;
+            s.full  = true;
+            s.away  = true;
+            ggml_set_name(s.w_hot, (std::string(it.w->name) + ".hot").c_str());
+            ggml_backend_tensor_alloc(window, s.w_hot, (char *) ggml_backend_buffer_get_base(window) + it.off);
+            g_kv_layers[i].stores.push_back({&(g_stores[it.w] = s), it.w});
+        }
+    }
+    kv_layers_fill();
+}
+
 static ggml_tensor * map_hot_ids(ggml_context * ctx, const store & s, ggml_tensor * ids) {
     ggml_tensor * ids_src = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids);
     ggml_tensor * ids_flat = ggml_reshape_1d(ctx, ids_src, ids->ne[0]*ids->ne[1]);
@@ -4670,7 +4866,7 @@ ggml_tensor * build_hot_ids(ggml_context * ctx, ggml_tensor * w, ggml_tensor * i
         return nullptr;
     }
     auto it = g_stores.find(tier_canon(w));
-    if (it == g_stores.end() || ids->ne[1] > (int64_t) g_tmax) {
+    if (it == g_stores.end() || it->second.away || !it->second.lut || ids->ne[1] > (int64_t) g_tmax) {
         return nullptr;
     }
     note_store_read(it->second);
@@ -4685,12 +4881,16 @@ ggml_tensor * build_mul_mat_id(
         ggml_tensor * ids,
         ggml_tensor * hot_ids) {
     auto it = g_stores.find(tier_canon(w));
-    if (it == g_stores.end() || ids->ne[1] > (int64_t) g_tmax) {
+    if (it == g_stores.end() || it->second.away || ids->ne[1] > (int64_t) g_tmax) {
         return ggml_mul_mat_id(ctx, w, x, ids);
     }
 
     const store & s = it->second;
     note_store_read(s);
+    if (!s.lut) {
+        // LLAMA_EXPERT_LEND_KV_LAYERS: the slots are the experts
+        return ggml_mul_mat_id(ctx, s.w_hot, x, ids);
+    }
 
     if (!hot_ids) {
         hot_ids = map_hot_ids(ctx, s, ids);

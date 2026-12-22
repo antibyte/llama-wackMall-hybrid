@@ -360,6 +360,17 @@ option. It defaults to `0`, is bit-identical and replaces the work split of
 `LLAMA_EXPERT_CPU_ACT_PARALLEL` for these graphs. On the Ryzen 7 4800H it saved
 about 4% of the cold compute time of Qwen4.
 
+`GGML_CPU_MOE_IQ_REPACK=1` (default `0`, needs `GGML_CPU_MOE_PIPELINE=1`) keeps a
+second copy of the merged gate/up rows of IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS
+and IQ3_S experts in RAM, in a form that stores every weight in its own bits
+instead of a grid index. The stock dot products of these types are limited by
+the grid lookups on AVX2 CPUs, the wide form is limited by the RAM bandwidth.
+The dot products are bit-identical. A helper thread converts an expert after
+the CPU used it for the first time and the stock code serves it until then. The
+copy takes 1.2 to 1.6 times the size of the converted rows, at most
+`GGML_CPU_MOE_IQ_REPACK_MIB` (default 8192). With the option on, the best
+`LLAMA_ARG_THREADS` is the number of cores rather than of SMT threads.
+
 `LLAMA_EXPERT_CPU_DOWN_PREFETCH=0..8` optionally issues software prefetches for
 future Down-weight rows. It defaults to `0`, so the established inner loop is
 unchanged. This knob is CPU/cache dependent; a distance of one regressed on
