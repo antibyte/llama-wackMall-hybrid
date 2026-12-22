@@ -75,6 +75,7 @@ static atomic_uint_fast64_t g_moe_profile_activation_us[GGML_MOE_PROFILE_MAX_LAY
 static atomic_uint_fast64_t g_moe_profile_down_us[GGML_MOE_PROFILE_MAX_LAYERS];
 static atomic_int g_moe_single_row_chunk = 64;
 static atomic_bool g_moe_parallel_activation;
+static atomic_bool g_moe_expert_pipeline;
 static atomic_int g_moe_down_prefetch;
 static atomic_bool g_moe_reuse_rows;
 static atomic_bool g_moe_multi_row;
@@ -171,6 +172,14 @@ int ggml_cpu_moe_get_single_row_chunk(void) {
 
 void ggml_cpu_moe_set_parallel_activation(bool enabled) {
     atomic_store_explicit(&g_moe_parallel_activation, enabled, memory_order_relaxed);
+}
+
+void ggml_cpu_moe_set_expert_pipeline(bool enabled) {
+    atomic_store_explicit(&g_moe_expert_pipeline, enabled, memory_order_relaxed);
+}
+
+bool ggml_cpu_moe_get_expert_pipeline(void) {
+    return atomic_load_explicit(&g_moe_expert_pipeline, memory_order_relaxed);
 }
 
 bool ggml_cpu_moe_get_parallel_activation(void) {
@@ -2526,6 +2535,14 @@ static int ggml_moe_column_expert(const int64_t * col0, const int64_t * counts, 
     return lo;
 }
 
+// types whose AVX2 vec_dot takes several columns of the second operand at once
+static bool ggml_cpu_moe_multi_row_type(enum ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS;
+}
+
+// larger batches keep the activation on all threads
+#define GGML_MOE_PIPELINE_MAX_TOKENS 8
+
 static void ggml_compute_forward_moe_cold(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -2639,8 +2656,8 @@ static void ggml_compute_forward_moe_cold(
     const int profile_layer = profile_phases ? dst->op_params[0] : -1;
     const bool multi_row = ggml_cpu_moe_get_multi_row() && ggml_cpu_has_avx2();
     const bool reuse_rows = ggml_cpu_moe_get_reuse_rows() || multi_row;
-    const bool multi_gate_up = multi_row && type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K;
-    const bool multi_down = multi_row && type_d == GGML_TYPE_Q5_K;
+    const bool multi_gate_up = multi_row && ggml_cpu_moe_multi_row_type(type_g) && ggml_cpu_moe_multi_row_type(type_u);
+    const bool multi_down = multi_row && ggml_cpu_moe_multi_row_type(type_d);
     const bool fused_gate_up = ggml_cpu_moe_get_fused_gate_up() &&
             type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K && ggml_cpu_has_avx2();
     const bool verify_transient = atomic_load_explicit(&g_moe_transient_gate_up_verify, memory_order_acquire);
@@ -2650,6 +2667,16 @@ static void ggml_compute_forward_moe_cold(
         from_fx((const float *) ((const char *) x->data + t*x->nb[2]), xq + t*q_embd, ne_embd);
         if (split_xq) {
             from_fu((const float *) ((const char *) x->data + t*x->nb[2]), xq_u + t*q_embd_u, ne_embd);
+        }
+    }
+
+    // the columns of the experts that are computed elsewhere are zero
+    for (int64_t i = ith; i < n_ids*n_tokens; i += nth) {
+        const int64_t t  = i/n_ids;
+        const int64_t id = i%n_ids;
+        const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+        if (e >= 0 && e < n_as && cold_mask[e] == 0) {
+            memset((char *) dst->data + t*dst->nb[2] + id*dst->nb[1], 0, n_out*sizeof(float));
         }
     }
 
@@ -2690,7 +2717,9 @@ static void ggml_compute_forward_moe_cold(
                 n_cold += cold;
                 if (!cold || (tail_on && tail_min[e] >= tail_rank)) {
                     // Phase C overwrites each computed (token, slot) column exactly once.
-                    memset((char *) dst->data + t*dst->nb[2] + id*dst->nb[1], 0, n_out*sizeof(float));
+                    if (cold) {
+                        memset((char *) dst->data + t*dst->nb[2] + id*dst->nb[1], 0, n_out*sizeof(float));
+                    }
                     n_skipped += cold;
                     continue;
                 }
@@ -2708,7 +2737,10 @@ static void ggml_compute_forward_moe_cold(
             col0[e] = coff;
             coff += matrix_row_counts[e];
             if (matrix_row_counts[e] > 0) {
-                atomic_store_explicit((atomic_int *) atomic_current_chunk[e], nth, memory_order_relaxed);
+                atomic_int * ctr = (atomic_int *) atomic_current_chunk[e];
+                atomic_store_explicit(ctr + 0, nth, memory_order_relaxed);
+                atomic_store_explicit(ctr + 1, nth, memory_order_relaxed);
+                atomic_store_explicit(ctr + 2, 0, memory_order_relaxed);
             }
         }
         memset(transient_gate_up, 0, (size_t) maxc*sizeof(uint8_t));
@@ -2744,6 +2776,23 @@ static void ggml_compute_forward_moe_cold(
         }
         ggml_barrier(params->threadpool);
     }
+
+    int act = dst->op_params[1];
+    if (act == GGML_MOE_COLD_ACT_DEFAULT) {
+        act = (w_gate == w_up) ? GGML_MOE_COLD_ACT_GELU : GGML_MOE_COLD_ACT_SILU;
+    }
+    float act_beta, act_lb, act_limit;
+    memcpy(&act_beta,  &dst->op_params[2], sizeof(float));
+    memcpy(&act_lb,    &dst->op_params[3], sizeof(float));
+    memcpy(&act_limit, &dst->op_params[4], sizeof(float));
+    // src[7] is either the i64 gate weight pointers (unused here) or the f32 gate/up scale
+    const float * gu_scale = (dst->src[7] && dst->src[7]->type == GGML_TYPE_F32) ? (const float *) dst->src[7]->data : NULL;
+
+    // expert pipeline: no barriers between the phases, each expert moves on by itself
+    // the thread that finishes the last gate/up rows of an expert computes its activation, then its down rows may start
+    // counters in the cache line of an expert: chunk, threads left, activation done
+    const bool pipeline = nth > 1 && ggml_cpu_moe_get_expert_pipeline() && n_tokens <= GGML_MOE_PIPELINE_MAX_TOKENS &&
+            *transient_count == 0 && !verify_transient && !profile_phases;
 
     // phase A: gate/up dots for all cold slots into gate_out/up_out
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -2861,126 +2910,126 @@ static void ggml_compute_forward_moe_cold(
             }
             current_chunk = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed);
         }
+        if (pipeline && atomic_fetch_sub_explicit(ctr + 1, 1, memory_order_acq_rel) == 1) {
+            const float sc = gu_scale ? gu_scale[cur_a] : 1.0f;
+            for (int64_t c = col0[cur_a]; c < col0[cur_a] + cne1; c++) {
+                ggml_moe_activate_range_act(gate_out + c*n_ff, up_out + c*n_ff, 0, n_ff, act, act_beta, act_lb, sc, act_limit);
+                from_fa(gate_out + c*n_ff, act_q + c*q_ff, n_ff);
+            }
+            atomic_store_explicit(ctr + 0, nth, memory_order_relaxed);
+            atomic_store_explicit(ctr + 2, 1, memory_order_release);
+        }
     }
 
-    if (verify_transient) {
-        ggml_barrier(params->threadpool);
-    }
-    if (*transient_count > 0 && ith == 0) {
-        ggml_cpu_moe_transient_gate_up_fetch_fn fetch =
-            atomic_load_explicit(&g_moe_transient_gate_up_fetch, memory_order_acquire);
-        GGML_ASSERT(fetch);
-        const int layer = dst->op_params[0];
-        for (int e = 0; e < n_as; ++e) {
-            for (int64_t c = 0; c < matrix_row_counts[e]; ++c) {
-                if (transient_gate_up[col0[e] + c]) {
-                    const struct mmid_row_mapping rm = matrix_rows[e*(int64_t)n_ids*n_tokens + c];
-                    float * gate = gate_out + (col0[e] + c)*n_ff;
-                    float * up = up_out + (col0[e] + c)*n_ff;
-                    float * fetch_gate = verify_transient ? transient_verify : gate;
-                    float * fetch_up = verify_transient ? transient_verify + n_ff : up;
-                    GGML_ASSERT(fetch(layer, e, rm.i2, fetch_gate, fetch_up, n_ff));
-                    if (verify_transient) {
-                        const size_t bytes = (size_t) n_ff*sizeof(float);
-                        if (memcmp(gate, fetch_gate, bytes) != 0 || memcmp(up, fetch_up, bytes) != 0) {
-                            int64_t first = -1;
-                            bool first_is_up = false;
-                            for (int64_t i = 0; i < n_ff; ++i) {
-                                if (memcmp(gate + i, fetch_gate + i, sizeof(float)) != 0) {
-                                    first = i;
-                                    break;
+    if (!pipeline) {
+        if (verify_transient) {
+            ggml_barrier(params->threadpool);
+        }
+        if (*transient_count > 0 && ith == 0) {
+            ggml_cpu_moe_transient_gate_up_fetch_fn fetch =
+                atomic_load_explicit(&g_moe_transient_gate_up_fetch, memory_order_acquire);
+            GGML_ASSERT(fetch);
+            const int layer = dst->op_params[0];
+            for (int e = 0; e < n_as; ++e) {
+                for (int64_t c = 0; c < matrix_row_counts[e]; ++c) {
+                    if (transient_gate_up[col0[e] + c]) {
+                        const struct mmid_row_mapping rm = matrix_rows[e*(int64_t)n_ids*n_tokens + c];
+                        float * gate = gate_out + (col0[e] + c)*n_ff;
+                        float * up = up_out + (col0[e] + c)*n_ff;
+                        float * fetch_gate = verify_transient ? transient_verify : gate;
+                        float * fetch_up = verify_transient ? transient_verify + n_ff : up;
+                        GGML_ASSERT(fetch(layer, e, rm.i2, fetch_gate, fetch_up, n_ff));
+                        if (verify_transient) {
+                            const size_t bytes = (size_t) n_ff*sizeof(float);
+                            if (memcmp(gate, fetch_gate, bytes) != 0 || memcmp(up, fetch_up, bytes) != 0) {
+                                int64_t first = -1;
+                                bool first_is_up = false;
+                                for (int64_t i = 0; i < n_ff; ++i) {
+                                    if (memcmp(gate + i, fetch_gate + i, sizeof(float)) != 0) {
+                                        first = i;
+                                        break;
+                                    }
+                                    if (memcmp(up + i, fetch_up + i, sizeof(float)) != 0) {
+                                        first = i;
+                                        first_is_up = true;
+                                        break;
+                                    }
                                 }
-                                if (memcmp(up + i, fetch_up + i, sizeof(float)) != 0) {
-                                    first = i;
-                                    first_is_up = true;
-                                    break;
-                                }
+                                const float cpu = first_is_up ? up[first] : gate[first];
+                                const float gpu = first_is_up ? fetch_up[first] : fetch_gate[first];
+                                uint32_t cpu_bits;
+                                uint32_t gpu_bits;
+                                memcpy(&cpu_bits, &cpu, sizeof(cpu_bits));
+                                memcpy(&gpu_bits, &gpu, sizeof(gpu_bits));
+                                fprintf(stderr, "ggml_cpu_moe: transient mismatch layer=%d expert=%d token=%d part=%s index=%lld cpu=%08x gpu=%08x\n",
+                                        layer, e, rm.i2, first_is_up ? "up" : "gate", (long long) first, cpu_bits, gpu_bits);
+                            } else if (!atomic_exchange_explicit(&g_moe_transient_gate_up_verify_seen, true, memory_order_relaxed)) {
+                                fprintf(stderr, "ggml_cpu_moe: transient verification active; first row is bit-exact\n");
                             }
-                            const float cpu = first_is_up ? up[first] : gate[first];
-                            const float gpu = first_is_up ? fetch_up[first] : fetch_gate[first];
-                            uint32_t cpu_bits;
-                            uint32_t gpu_bits;
-                            memcpy(&cpu_bits, &cpu, sizeof(cpu_bits));
-                            memcpy(&gpu_bits, &gpu, sizeof(gpu_bits));
-                            fprintf(stderr, "ggml_cpu_moe: transient mismatch layer=%d expert=%d token=%d part=%s index=%lld cpu=%08x gpu=%08x\n",
-                                    layer, e, rm.i2, first_is_up ? "up" : "gate", (long long) first, cpu_bits, gpu_bits);
-                        } else if (!atomic_exchange_explicit(&g_moe_transient_gate_up_verify_seen, true, memory_order_relaxed)) {
-                            fprintf(stderr, "ggml_cpu_moe: transient verification active; first row is bit-exact\n");
                         }
                     }
                 }
             }
         }
-    }
-    ggml_barrier(params->threadpool);
-    if (profile_phases) {
-        if (ith == 0) {
-            phase_clock[1] = ggml_time_us();
-        }
         ggml_barrier(params->threadpool);
-    }
-
-    // phase B (multi-threaded): activation (SwiGLU/GELU/SITU) + quantize the intermediate
-    const int64_t total_cols = n_as > 0 ? (col0[n_as - 1] + matrix_row_counts[n_as - 1]) : 0;
-    int act = dst->op_params[1];
-    if (act == GGML_MOE_COLD_ACT_DEFAULT) {
-        act = (w_gate == w_up) ? GGML_MOE_COLD_ACT_GELU : GGML_MOE_COLD_ACT_SILU;
-    }
-    float act_beta, act_lb, act_limit;
-    memcpy(&act_beta,  &dst->op_params[2], sizeof(float));
-    memcpy(&act_lb,    &dst->op_params[3], sizeof(float));
-    memcpy(&act_limit, &dst->op_params[4], sizeof(float));
-    // src[7] is either the i64 gate weight pointers (unused here) or the f32 gate/up scale
-    const float * gu_scale = (dst->src[7] && dst->src[7]->type == GGML_TYPE_F32) ? (const float *) dst->src[7]->data : NULL;
-
-    if (ggml_cpu_moe_get_parallel_activation()) {
-        // A decode graph often has fewer cold columns than CPU workers. Split
-        // the activation at quant-block boundaries so all workers can help a
-        // singleton column without changing any quantization block's inputs.
-        const int64_t block = ggml_blck_size(vdt_d);
-        GGML_ASSERT(block > 0 && n_ff % block == 0);
-        const int64_t blocks_per_col = n_ff / block;
-        const int64_t total_blocks = total_cols * blocks_per_col;
-        int64_t current = total_blocks * ith / nth;
-        const int64_t end = total_blocks * (ith + 1) / nth;
-
-        while (current < end) {
-            const int64_t c = current / blocks_per_col;
-            const int64_t column_end = MIN(end, (c + 1)*blocks_per_col);
-            const int64_t i0 = (current % blocks_per_col)*block;
-            const int64_t i1 = i0 + (column_end - current)*block;
-            float * go = gate_out + c*n_ff;
-            float * uo = up_out + c*n_ff;
-            const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
-            ggml_moe_activate_range_act(go, uo, i0, i1, act, act_beta, act_lb, sc, act_limit);
-            from_fa(go + i0, act_q + c*q_ff + ggml_row_size(vdt_d, i0), i1 - i0);
-            current = column_end;
+        if (profile_phases) {
+            if (ith == 0) {
+                phase_clock[1] = ggml_time_us();
+            }
+            ggml_barrier(params->threadpool);
         }
-    } else {
-        for (int64_t c = ith; c < total_cols; c += nth) {
-            float * go = gate_out + c*n_ff;
-            float * uo = up_out + c*n_ff;
-            const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
-            ggml_moe_activate_range_act(go, uo, 0, n_ff, act, act_beta, act_lb, sc, act_limit);
-            from_fa(go, act_q + c*q_ff, n_ff);
-        }
-    }
 
-    if (ith == 0) {
-        // reset phase-C chunk counters
-        for (int e = 0; e < n_as; e++) {
-            if (matrix_row_counts[e] > 0) {
-                atomic_store_explicit((atomic_int *) atomic_current_chunk[e], nth, memory_order_relaxed);
+        // phase B (multi-threaded): activation (SwiGLU/GELU/SITU) + quantize the intermediate
+        const int64_t total_cols = n_as > 0 ? (col0[n_as - 1] + matrix_row_counts[n_as - 1]) : 0;
+        if (ggml_cpu_moe_get_parallel_activation()) {
+            // A decode graph often has fewer cold columns than CPU workers. Split
+            // the activation at quant-block boundaries so all workers can help a
+            // singleton column without changing any quantization block's inputs.
+            const int64_t block = ggml_blck_size(vdt_d);
+            GGML_ASSERT(block > 0 && n_ff % block == 0);
+            const int64_t blocks_per_col = n_ff / block;
+            const int64_t total_blocks = total_cols * blocks_per_col;
+            int64_t current = total_blocks * ith / nth;
+            const int64_t end = total_blocks * (ith + 1) / nth;
+
+            while (current < end) {
+                const int64_t c = current / blocks_per_col;
+                const int64_t column_end = MIN(end, (c + 1)*blocks_per_col);
+                const int64_t i0 = (current % blocks_per_col)*block;
+                const int64_t i1 = i0 + (column_end - current)*block;
+                float * go = gate_out + c*n_ff;
+                float * uo = up_out + c*n_ff;
+                const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
+                ggml_moe_activate_range_act(go, uo, i0, i1, act, act_beta, act_lb, sc, act_limit);
+                from_fa(go + i0, act_q + c*q_ff + ggml_row_size(vdt_d, i0), i1 - i0);
+                current = column_end;
+            }
+        } else {
+            for (int64_t c = ith; c < total_cols; c += nth) {
+                float * go = gate_out + c*n_ff;
+                float * uo = up_out + c*n_ff;
+                const float sc = gu_scale ? gu_scale[ggml_moe_column_expert(col0, matrix_row_counts, n_as, c)] : 1.0f;
+                ggml_moe_activate_range_act(go, uo, 0, n_ff, act, act_beta, act_lb, sc, act_limit);
+                from_fa(go, act_q + c*q_ff, n_ff);
             }
         }
-    }
 
-    ggml_barrier(params->threadpool);
-    if (profile_phases) {
         if (ith == 0) {
-            phase_clock[2] = ggml_time_us();
+            // reset phase-C chunk counters
+            for (int e = 0; e < n_as; e++) {
+                if (matrix_row_counts[e] > 0) {
+                    atomic_store_explicit((atomic_int *) atomic_current_chunk[e], nth, memory_order_relaxed);
+                }
+            }
         }
+
         ggml_barrier(params->threadpool);
+        if (profile_phases) {
+            if (ith == 0) {
+                phase_clock[2] = ggml_time_us();
+            }
+            ggml_barrier(params->threadpool);
+        }
     }
 
     // phase C: down dots for all cold slots, scattered into dst
@@ -2991,6 +3040,12 @@ static void ggml_compute_forward_moe_cold(
             continue;
         }
         const char * wd = (const char *) w_down->data + cur_a*w_down->nb[2];
+        if (pipeline) {
+            atomic_int * activated = (atomic_int *) atomic_current_chunk[cur_a] + 2;
+            while (!atomic_load_explicit(activated, memory_order_acquire)) {
+                ggml_thread_cpu_relax();
+            }
+        }
 
         const int64_t nr0 = n_out;
         const int64_t nr1 = cne1;
@@ -3005,6 +3060,10 @@ static void ggml_compute_forward_moe_cold(
         if (nchunk0*nchunk1 < nth*4 || disable_chunking) {
             nchunk0 = nr0 > nr1 ? nth : 1;
             nchunk1 = nr0 > nr1 ? 1 : nth;
+        }
+        if (pipeline && nchunk1 == 1) {
+            // the threads arrive at different times: smaller parts even that out
+            nchunk0 = MAX(nchunk0, MIN(4*nth, (nr0 + 15)/16));
         }
         const int64_t dr0 = (nr0 + nchunk0 - 1)/nchunk0;
         const int64_t dr1 = (nr1 + nchunk1 - 1)/nchunk1;

@@ -352,6 +352,14 @@ but the Ryzen 7 4800H measurement showed that this phase accounts for only a
 small part of cold compute. It must be selected by measurement rather than
 core-utilization appearance.
 
+`LLAMA_EXPERT_CPU_PIPELINE=1` removes the barriers between the gate/up,
+activation and down phases for graphs of up to 8 tokens. The thread that
+finishes the last gate/up rows of an expert computes its activation, then the
+down rows of that expert may start, split into smaller parts than without the
+option. It defaults to `0`, is bit-identical and replaces the work split of
+`LLAMA_EXPERT_CPU_ACT_PARALLEL` for these graphs. On the Ryzen 7 4800H it saved
+about 4% of the cold compute time of Qwen4.
+
 `LLAMA_EXPERT_CPU_DOWN_PREFETCH=0..8` optionally issues software prefetches for
 future Down-weight rows. It defaults to `0`, so the established inner loop is
 unchanged. This knob is CPU/cache dependent; a distance of one regressed on

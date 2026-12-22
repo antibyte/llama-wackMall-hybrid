@@ -138,6 +138,7 @@ static bool g_collect_counts = true;
 static bool g_timing_enabled = false;
 static int  g_cpu_single_row_chunk = 64;
 static bool g_cpu_parallel_activation = false;
+static bool g_cpu_expert_pipeline = false;
 static bool g_cpu_async = false;
 static bool g_cold_first = false;
 static int  g_cpu_down_prefetch = 0;
@@ -1809,6 +1810,7 @@ static bool explicitly_requested_by_env() {
         "LLAMA_EXPERT_TIMING",
         "LLAMA_EXPERT_CPU_CHUNK",
         "LLAMA_EXPERT_CPU_ACT_PARALLEL",
+        "LLAMA_EXPERT_CPU_PIPELINE",
         "LLAMA_EXPERT_CPU_ASYNC",
         "LLAMA_EXPERT_CPU_DOWN_PREFETCH",
         "LLAMA_EXPERT_CPU_REUSE_ROWS",
@@ -3624,6 +3626,15 @@ void init(const llama_model & model) {
         }
         g_cpu_parallel_activation = value == 1;
     }
+    if (const char * pipeline = getenv("LLAMA_EXPERT_CPU_PIPELINE")) {
+        int value = 0;
+        if (!parse_nonnegative_int(pipeline, value) || value > 1) {
+            TIER_LOG("%s: invalid LLAMA_EXPERT_CPU_PIPELINE='%s'; expected 0 or 1\n",
+                    __func__, pipeline);
+            return;
+        }
+        g_cpu_expert_pipeline = value == 1;
+    }
     if (const char * async = getenv("LLAMA_EXPERT_CPU_ASYNC")) {
         int value = 0;
         if (!parse_nonnegative_int(async, value) || value > 1) {
@@ -3714,6 +3725,7 @@ void init(const llama_model & model) {
     }
     ggml_cpu_moe_set_single_row_chunk(g_cpu_single_row_chunk);
     ggml_cpu_moe_set_parallel_activation(g_cpu_parallel_activation);
+    ggml_cpu_moe_set_expert_pipeline(g_cpu_expert_pipeline);
     ggml_cpu_moe_set_down_prefetch(g_cpu_down_prefetch);
     ggml_cpu_moe_set_reuse_rows(g_cpu_reuse_rows);
     ggml_cpu_moe_set_multi_row(g_cpu_multi_row);
@@ -4485,8 +4497,8 @@ void init(const llama_model & model) {
         TIER_LOG("%s: CUDA graph caching during adaptation: %s\n", __func__,
                 g_mutable_disabled_cuda_graphs ? "disabled" : "enabled (experimental)");
     }
-    TIER_LOG("%s: CPU cold singleton chunk size: %d rows; block-parallel activation: %s; down prefetch: %d; row reuse: %s; multi-row AVX2: %s; fused Gate/Up AVX2: %s; shared hot IDs: %s; skip-sentinel MMVQ: %s; async overlap: %s\n",
-            __func__, g_cpu_single_row_chunk, g_cpu_parallel_activation ? "on" : "off",
+    TIER_LOG("%s: CPU cold singleton chunk size: %d rows; block-parallel activation: %s; expert pipeline: %s; down prefetch: %d; row reuse: %s; multi-row AVX2: %s; fused Gate/Up AVX2: %s; shared hot IDs: %s; skip-sentinel MMVQ: %s; async overlap: %s\n",
+            __func__, g_cpu_single_row_chunk, g_cpu_parallel_activation ? "on" : "off", g_cpu_expert_pipeline ? "on" : "off",
             g_cpu_down_prefetch, g_cpu_reuse_rows ? "on" : "off", g_cpu_multi_row ? "on" : "off",
             g_cpu_fused_gate_up ? "on" : "off", g_shared_hot_ids ? "on" : "off",
             g_skip_sentinel ? "on" : "off", g_cpu_async ? "on" : "off");

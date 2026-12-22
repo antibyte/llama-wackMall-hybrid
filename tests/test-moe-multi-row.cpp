@@ -1,12 +1,14 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "quants.h"
+#include "ggml-quants.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <random>
 #include <vector>
 
 static void test_type(enum ggml_type type) {
@@ -47,6 +49,56 @@ static void test_type(enum ggml_type type) {
     traits->vec_dot(n, combined.data(), sizeof(float), weight_q.data(), 0,
             input_q.data(), input_bytes, nrc);
     GGML_ASSERT(std::memcmp(reference.data(), combined.data(), sizeof(reference)) == 0);
+}
+
+// the vectorized kernels against a dot product of the dequantized values, and the input quantization against the reference
+static void test_random(enum ggml_type type) {
+    constexpr int n = 1024;
+    constexpr int nrc = 2;
+    const auto * traits = ggml_get_type_traits_cpu(type);
+    const auto * q8_traits = ggml_get_type_traits_cpu(traits->vec_dot_type);
+    std::mt19937 rng(42);
+    std::normal_distribution<float> normal;
+    const size_t input_bytes = ggml_row_size(traits->vec_dot_type, n);
+    for (int round = 0; round < 40; ++round) {
+        std::vector<float> weights(n), dequantized(n), input(nrc*n);
+        for (auto & v : weights) {
+            v = normal(rng)*0.05f;
+        }
+        for (int i = 0; i < nrc*n; ++i) {
+            input[i] = normal(rng)*(i % 97 == round % 97 ? 20.0f : 1.0f);
+        }
+        if (round % 5 == 0) {
+            std::fill(input.begin() + 256, input.begin() + 512, 0.0f);
+            input[600] = 50.0f;
+            input[700] = -50.0f;
+        }
+        std::vector<uint8_t> weight_q(ggml_row_size(type, n));
+        std::vector<uint8_t> input_q(nrc*input_bytes), input_ref(nrc*input_bytes);
+        traits->from_float(weights.data(), weight_q.data(), n);
+        for (int r = 0; r < nrc; ++r) {
+            q8_traits->from_float(input.data() + r*n, input_q.data() + r*input_bytes, n);
+            quantize_row_q8_K_ref(input.data() + r*n, (block_q8_K *) (input_ref.data() + r*input_bytes), n);
+        }
+        GGML_ASSERT(input_q == input_ref);
+
+        std::array<float, nrc> result{};
+        traits->vec_dot(n, result.data(), sizeof(float), weight_q.data(), 0, input_q.data(), input_bytes, nrc);
+        ggml_get_type_traits(type)->to_float(weight_q.data(), dequantized.data(), n);
+        for (int r = 0; r < nrc; ++r) {
+            const auto * q8 = (const block_q8_K *) (input_q.data() + r*input_bytes);
+            double sum = 0.0;
+            double norm = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const double v = (double) dequantized[i]*q8[i/QK_K].d*q8[i/QK_K].qs[i%QK_K];
+                sum += v;
+                norm += std::fabs(v);
+            }
+            if (std::fabs(result[r] - sum) > 1e-5*norm) {
+                GGML_ABORT("vec_dot differs: type=%d column=%d got %g expected %g", (int) type, r, result[r], sum);
+            }
+        }
+    }
 }
 
 static void test_q4_gate_up_pair() {
@@ -91,13 +143,20 @@ static void test_q4_gate_up_pair() {
 static void fill_moe_weight(ggml_tensor * tensor, int salt) {
     const auto * traits = ggml_get_type_traits_cpu(tensor->type);
     GGML_ASSERT(traits->from_float != nullptr);
+    // a row only depends on its phase, so each of the 101 rows is quantized once
+    std::array<std::vector<uint8_t>, 101> rows;
     std::vector<float> row(tensor->ne[0]);
     for (int64_t e = 0; e < tensor->ne[2]; ++e) {
         for (int64_t r = 0; r < tensor->ne[1]; ++r) {
-            for (int64_t i = 0; i < tensor->ne[0]; ++i) {
-                row[i] = float((i*17 + r*3 + e*7 + salt*11) % 101 - 50)*0.003f;
+            const int phase = int((r*3 + e*7 + salt*11) % 101);
+            if (rows[phase].empty()) {
+                for (int64_t i = 0; i < tensor->ne[0]; ++i) {
+                    row[i] = float((i*17 + phase) % 101 - 50)*0.003f;
+                }
+                rows[phase].resize(tensor->nb[1]);
+                traits->from_float(row.data(), rows[phase].data(), tensor->ne[0]);
             }
-            traits->from_float(row.data(), (char *) tensor->data + e*tensor->nb[2] + r*tensor->nb[1], tensor->ne[0]);
+            std::memcpy((char *) tensor->data + e*tensor->nb[2] + r*tensor->nb[1], rows[phase].data(), tensor->nb[1]);
         }
     }
 }
@@ -142,7 +201,8 @@ static void test_rows4(enum ggml_type type) {
     }
 }
 
-static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml_type down_type, int tail_rank = 0) {
+static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml_type down_type, int tail_rank = 0,
+        enum ggml_type gate_type = GGML_TYPE_Q4_K) {
     constexpr int n_embd = 512;
     constexpr int n_ff = 512;
     constexpr int n_out = 256;
@@ -152,8 +212,8 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
     ggml_context * ctx = ggml_init(params);
     GGML_ASSERT(ctx != nullptr);
 
-    auto * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert);
-    auto * up = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert);
+    auto * gate = ggml_new_tensor_3d(ctx, gate_type, n_embd, n_ff, n_expert);
+    auto * up = ggml_new_tensor_3d(ctx, gate_type, n_embd, n_ff, n_expert);
     auto * down = ggml_new_tensor_3d(ctx, down_type, n_ff, n_out, n_expert);
     auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
     auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
@@ -190,7 +250,11 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
     ggml_cpu_moe_set_tail_skip(tail_rank);
 
     std::vector<uint8_t> reference(ggml_nbytes(result));
-    for (int threads : {1, 2, 4, 8}) {
+    for (int run = 0; run < 7; ++run) {
+        // the expert pipeline must give the same bits as the phases with barriers
+        const int threads = std::array<int, 7>{1, 2, 4, 8, 2, 4, 8}[run];
+        const bool pipeline = run >= 4;
+        ggml_cpu_moe_set_expert_pipeline(pipeline);
         auto plan = ggml_graph_plan(graph, threads, nullptr);
         GGML_ASSERT(plan.n_threads == threads);
         std::vector<uint8_t> work(plan.work_size + 64);
@@ -212,13 +276,15 @@ static void test_moe_cold(int n_tokens, int mask_mode, bool optimized, enum ggml
                 GGML_ASSERT(computed == nonzero);
             }
         }
-        if (threads == 1) {
+        if (run == 0) {
             std::memcpy(reference.data(), result->data, reference.size());
         } else if (std::memcmp(reference.data(), result->data, reference.size()) != 0) {
-            GGML_ABORT("MOE_COLD output differs: tokens=%d mask=%d optimized=%d threads=%d down=%d", n_tokens, mask_mode, optimized, threads, (int) down_type);
+            GGML_ABORT("MOE_COLD output differs: tokens=%d mask=%d optimized=%d threads=%d down=%d pipeline=%d",
+                    n_tokens, mask_mode, optimized, threads, (int) down_type, pipeline);
         }
     }
     ggml_cpu_moe_set_tail_skip(0);
+    ggml_cpu_moe_set_expert_pipeline(false);
     ggml_free(ctx);
 }
 
@@ -315,8 +381,10 @@ static void test_moe_cold_ref(enum ggml_type up_type, float limit, bool optimize
 int main() {
     ggml_cpu_init();
     if (ggml_cpu_has_avx2()) {
-        test_type(GGML_TYPE_Q4_K);
-        test_type(GGML_TYPE_Q5_K);
+        for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+            test_type(type);
+            test_random(type);
+        }
         test_q4_gate_up_pair();
         test_rows4(GGML_TYPE_Q4_K);
         test_rows4(GGML_TYPE_Q6_K);
@@ -333,6 +401,11 @@ int main() {
         test_moe_cold(3, 0, optimized, GGML_TYPE_Q5_K, 1);
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q4_K);
         test_moe_cold(1, 0, optimized, GGML_TYPE_Q6_K);
+        for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+            for (int n_tokens : {1, 2, 9}) {
+                test_moe_cold(n_tokens, 0, optimized, GGML_TYPE_Q6_K, 0, type);
+            }
+        }
         test_moe_cold_ref(GGML_TYPE_Q4_K, 0.0f, optimized);
         test_moe_cold_ref(GGML_TYPE_Q6_K, 0.0f, optimized);
         test_moe_cold_ref(GGML_TYPE_Q4_K, 0.05f, optimized);

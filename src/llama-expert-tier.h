@@ -36,10 +36,13 @@ struct llama_model;
 //   LLAMA_EXPERT_CPU_CHUNK - singleton cold-expert row chunk, power of two 16..256
 //   LLAMA_EXPERT_CPU_ACT_PARALLEL - 1: split activation/quantization across
 //                                   quant blocks when cold columns are sparse
+//   LLAMA_EXPERT_CPU_PIPELINE - 1: up to 8 tokens: each cold expert moves on from
+//                               gate/up over activation to down by itself, no
+//                               barriers between the phases (default 0)
 //   LLAMA_EXPERT_CPU_ASYNC - 1: experimental CPU-cold/GPU-hot layer overlap
 //   LLAMA_EXPERT_CPU_DOWN_PREFETCH - down-weight row prefetch distance, 0..8
 //   LLAMA_EXPERT_CPU_REUSE_ROWS - 1: reuse weight rows across repeated MTP experts
-//   LLAMA_EXPERT_CPU_MULTI_ROW - 1: AVX2 Q4_K/Q5_K dots share decoded weight
+//   LLAMA_EXPERT_CPU_MULTI_ROW - 1: AVX2 K-quant/IQ4_XS dots share decoded weight
 //                                blocks across repeated MTP expert selections
 //   LLAMA_EXPERT_CPU_FUSED_GATE_UP - 1: AVX2 Q4_K Gate/Up dots share Q8_K
 //                                    activation loads (default 0)

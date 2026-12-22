@@ -1,3 +1,44 @@
+# CPU-Experten: Zwei-Token-Kernel und Pipeline vom 2026-12-22
+
+Rechner, Modell und Rezept wie in der Runde vom 2026-12-21 (Profil Balanced, ohne CPU-Turbo, 64k Kontext, je Lauf ein eigener Server). "Live" ist `build-main-sm75` vor dieser Runde, "Neu" dieser Stand mit `LLAMA_EXPERT_CPU_PIPELINE=1`.
+
+| Fall, Ausgabe in Tokens/s | Live | Neu | Aenderung |
+|---|---:|---:|---:|
+| 6 kurze Prompts x 250, mit Tools, greedy | 45,03 / 46,95 | 48,14 / 47,69 | +4,2 % |
+| 3 Code-Edits x 300, mit Tools, greedy | 48,50 / 48,43 | 50,14 / 49,54 | +2,8 % |
+| 31,8k Tokens Eingabe, 4 Antworten x 250, greedy | 43,91 | 45,41 | +3,4 % |
+
+Die Texte sind gleich. Ausnahme ist ein Edit-Prompt, der auch im Live-Build von Lauf zu Lauf wechselt. Einzelne Laeufe streuen um bis zu 7 % (31,8k mit nur einer Antwort: Live 38,2 / 34,8, Neu 36,2 / 40,0). In jedem Paar lief Live zuerst, der erste Lauf einer Reihe ist oft langsamer. Das zweite Paar der kurzen Prompts zeigt nur +1,6 %. Belastbar sind 2 bis 3 %.
+
+Dazu passt die Zeit im CPU-Op, die kaum streut: 308 -> 292 us je Schicht durch die Kernel (`LLAMA_EXPERT_TIMING=1`, gleicher Prompt, warmer Dateicache) und 239 -> 229 us durch die Pipeline (eigene Zeitmarken, nur Graphen bis zwei Tokens). Zusammen ist das etwa 1 ms von 38 ms je Schritt.
+
+## Was sich geaendert hat
+
+- **Zwei-Token-Kernel.** Bei der MTP-Pruefung brauchen beide Tokens oft denselben Experten. Fuer Q4_K, Q5_K, Q6_K und IQ4_XS gibt es jetzt je einen AVX2-Kernel, der einen Unterblock einmal auspackt und direkt mit beiden Spalten verrechnet. Vorher liefen Q6_K, IQ4_XS und Q5_K-Gate/Up zweimal einzeln, die Mehrspalten-Kernel lagerten auf den Stack aus. Aus dem L2-Cache sinkt die Zeit fuer Gate und Up eines Experten um 17 bis 33 %. Aus dem RAM sind es im Einzeltest 38,6 -> 30,5 us (IQ4_XS), 40,4 -> 36,5 (Q5_K), 45,4 -> 43,6 (Q6_K) und 31,0 -> 30,7 (Q4_K), also fast so wenig wie fuer ein Token. Die Kernel gelten fuer alle Modelle, ohne Schalter, und liefern dieselben Bits wie vorher.
+- **Eingabequantisierung** (`quantize_row_q8_K`) mit AVX2, bitgleich zur Referenz. Die Null-Spalten der GPU-Experten schreiben alle Threads statt nur einem.
+- **`LLAMA_EXPERT_CPU_PIPELINE=1`** (Standard 0): Bis 8 Tokens wandert jeder Experte fuer sich von Gate/Up ueber die Aktivierung nach Down, ohne Barrieren dazwischen. Die Down-Zeilen sind in kleinere Teile zerlegt, damit frueh fertige Threads mehr uebernehmen. Ohne diese Zerlegung bringt die Pipeline nichts.
+
+## Grenze
+
+Der CPU-Teil liest jetzt etwa 40 GB/s. Ein reiner Lesetest auf denselben Daten schafft 39 bis 40 GB/s, unabhaengig von Muster, Prefetch-Abstand und Threadzahl. Schnellere Kernel helfen hier nicht mehr, nur weniger gelesene Bytes.
+
+## Verworfen
+
+| Variante | Ergebnis |
+|---|---|
+| Experten der naechsten Schicht vorab in den L2/L3 laden (Router der naechsten Schicht, 8 Hilfsthreads) | 38 bis 43 % der kalten Experten getroffen, aber die GPU-Phase wird 30 bis 40 us je Schicht laenger und der CPU-Teil nicht kuerzer; mit und ohne Helfer auf dem Kern des Hauptthreads |
+| Pipeline mit fester Zeilenaufteilung | 243 bis 248 statt 240 us |
+| 12 / 16 Threads | 233 / 238 statt 228 us, GPU-Phase nicht kuerzer |
+| Prefetch 1 bis 8 KiB voraus, Gate und Up nacheinander | 37 bis 39 statt 39 GB/s |
+
+`__builtin_prefetch` in dichten Folgen wirkt auf Zen 2 nicht: Die meisten Anforderungen fallen weg, erst echte Ladebefehle fuellten den Cache.
+
+## Geprueft
+
+- `test-moe-multi-row` vergleicht die Pipeline mit 2, 4 und 8 Threads bitweise gegen einen Thread, die Kernel gegen ein Skalarprodukt der dequantisierten Werte und die Eingabequantisierung gegen die Referenz. Zwoelf Testprozesse gleichzeitig: kein Fehler.
+- Sieben von 70 Tests scheitern, dieselben wie im Live-Build (fehlende Vokabulardateien, fehlendes `jinja2`, `test-quantize-fns` und `test-quantize-perf` stuerzen bei einem Typ ohne CPU-Kernel ab). Lang laufende Tests (`test-backend-ops` komplett, `test-llama-archs`) liefen nicht mit, nur `MOE_COLD` und `MUL_MAT_ID`.
+- MiniCPM5-15B, Flint, Nemotron-Bolt, LingLoop und Bienenelfe liefern auf dem neuen Build dieselben Texte. Ihre Geschwindigkeit streute zu stark fuer eine Aussage, langsamer war keines.
+
 # Qwen4, Experten im freien KV-Speicher vom 2026-12-21
 
 Rechner, Modell und Rezept wie in der Runde vom 2026-12-18 (Profil Balanced, ohne CPU-Turbo, 64k Kontext, je Lauf ein eigener Server). Gemessen wurde ueber den Chat-Endpunkt mit Tool-Definitionen, weil 83 von 92 protokollierten Qwen4-Anfragen eine Tool-Grammatik mitbringen. "Live" ist `build-main-sm75` mit dem Rezept, "Neu" dieser Stand mit allen Schaltern unten. Eingespielt am 2026-12-22, `tokens_per_second` im Rezept 36 -> 45.
