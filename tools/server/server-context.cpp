@@ -3218,6 +3218,15 @@ private:
     // recurrent tail, so the restore test (pos_min < pos_next - n_swa) passed only checkpoints at least n_swa
     // tokens before the common prefix: Inkling/Caveling re-processed 1-2k tokens per tool round and a follow-up
     // turn often from 0 (no checkpoint far enough back).
+    // LLAMA_SERVER_APPEND_REUSE: 1 (default) keeps the cached prompt without a checkpoint when the new one only extends it
+    static bool append_reuse() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SERVER_APPEND_REUSE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        return on;
+    }
+
     static bool checkpoint_window_pos_min() {
         static const bool window = [] {
             const char * e = getenv("LLAMA_SERVER_CKPT_WINDOW_POS_MIN");
@@ -4460,7 +4469,11 @@ private:
 
                                 // checkpoints with the attention window's pos_min (LLAMA_SERVER_CKPT_WINDOW_POS_MIN, hybrid)
                                 const bool window_ckpt = ctx_tgt_is_hybrid && checkpoint_window_pos_min();
-                                if (pos_min >= pos_min_thold) {
+                                // The memory ends where the new tokens start: nothing is rolled back, so the state is complete. A slot
+                                // file holds only the attention window (pos_min = pos_next - n_swa + 1) and failed the test below.
+                                const bool append = append_reuse() && has_new_tokens && n_past == slot.prompt.n_tokens() &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == pos_next;
+                                if (!append && pos_min >= pos_min_thold) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -5004,6 +5017,15 @@ private:
                             }
                         }
                         if (!stuck) {
+                            if (cmoe_prefill_stepdown && half > cmoe_decode_ubatch) {
+                                // the reserve fit, but not the memory that the ops need on top of it
+                                cmoe_prefill_cap = half;
+                                set_cmoe_batch_phase(true);
+                                if (cmoe_phase_prefill) {
+                                    SRV_WRN("prefill compute OOM (ret = %d); retrying the batch at ubatch %d\n", ret, cmoe_active_ubatch);
+                                    return false;
+                                }
+                            }
                             SRV_ERR("prefill compute OOM (ret = %d); falling back to decode ubatch\n", ret);
                             return false;
                         }

@@ -1,4 +1,5 @@
 #include "llama-expert-tier.h"
+#include "llama-direct-upload.h"
 #include "llama-expert-pages.h"
 
 #include "llama-expert-adaptation.h"
@@ -4325,6 +4326,7 @@ void init(const llama_model & model) {
     }
 
     // fill lut/mask/hot weights
+    std::vector<llama_upload_job> uploads; // LLAMA_LOAD_THREADS
     g_layers.resize(n_layer);
     for (int il = 0; il < n_layer; il++) {
         const llama_layer & l = model.layers[il];
@@ -4388,6 +4390,14 @@ void init(const llama_model & model) {
                 }
                 for (int sl = 0; sl < (int) top.size(); sl++) {
                     const void * src_ptr = w->data ? (const char *) w->data + slice*top[sl] : zeros.data();
+#if defined(__linux__)
+                    int fd = -1;
+                    uint64_t file_offs = 0;
+                    if (llama_upload_threads() > 0 && w->data && moe_file_resolver(src_ptr, &fd, &file_offs)) {
+                        uploads.push_back({s.w_hot, slice*sl, src_ptr, fd, file_offs, slice});
+                        continue;
+                    }
+#endif
                     ggml_backend_tensor_set(s.w_hot, src_ptr, slice*sl, slice);
                 }
             }
@@ -4444,6 +4454,9 @@ void init(const llama_model & model) {
             }
             g_layers[il] = std::move(L);
         }
+    }
+    if (!uploads.empty()) {
+        llama_upload(uploads);
     }
 
     if (g_hot_set_mode) {

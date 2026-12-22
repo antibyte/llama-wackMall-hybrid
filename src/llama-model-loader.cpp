@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-direct-upload.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
@@ -21,6 +22,10 @@
 #include <future>
 #include <random>
 #include <regex>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1285,6 +1290,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 tn.str().c_str(), ggml_type_name(t_meta->type), ggml_backend_buft_name(buft));
         requant_type = GGML_TYPE_COUNT;
     }
+    if (requant_type == GGML_TYPE_COUNT && !ggml_backend_buft_is_host(buft) && llm_tensor_info_for(tn.tensor).op == GGML_OP_MUL_MAT &&
+            bf16_exact(t_meta, flags)) {
+        requant_type = GGML_TYPE_BF16;
+    }
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1535,6 +1544,42 @@ ggml_type llama_model_loader::requant_rule_for(const ggml_tensor * t_meta, int f
     return GGML_TYPE_COUNT;
 }
 
+bool llama_model_loader::bf16_exact(const ggml_tensor * t_meta, int flags) {
+    static const bool enabled = [] {
+        const char * env = std::getenv("LLAMA_BF16_EXACT");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    auto is_candidate = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 2 && t->ne[0] % 2 == 0 && ggml_nbytes(t) >= 256*1024;
+    };
+    if (!enabled || files.empty() || t_meta == nullptr || (flags & TENSOR_DUPLICATED) || !is_candidate(t_meta)) {
+        return false;
+    }
+#if defined(__linux__)
+    if (!bf16_exact_ahead) {
+        bf16_exact_ahead = true;
+        for (const auto & it : weights_map) {
+            if (is_candidate(it.second.tensor)) {
+                posix_fadvise(files.at(it.second.idx)->file_id(), (off_t) it.second.offs, (off_t) ggml_nbytes(it.second.tensor), POSIX_FADV_WILLNEED);
+            }
+        }
+    }
+#endif
+    const auto * weight = get_weight(ggml_get_name(t_meta));
+    if (weight == nullptr) {
+        return false;
+    }
+    std::vector<uint32_t> data(ggml_nelements(t_meta));
+    const auto & file = files.at(weight->idx);
+    file->seek(weight->offs, SEEK_SET);
+    file->read_raw(data.data(), data.size()*sizeof(uint32_t));
+    uint32_t low = 0;
+    for (const uint32_t v : data) {
+        low |= v & 0xffff;
+    }
+    return low == 0;
+}
+
 // 64-bit content hash over 8-byte words (cache key of a converted tensor)
 static uint64_t llama_requant_hash(const uint8_t * p, size_t n, uint64_t h) {
     const uint64_t k = 0x9E3779B97F4A7C15ULL;
@@ -1562,6 +1607,18 @@ void llama_model_loader::requant_load(ggml_tensor * cur, ggml_type src_type, con
     const size_t    dst_row   = ggml_row_size(dst_type, n_per_row);
     GGML_ASSERT(src_row*n_rows == src_size);
     dst.resize(dst_size);
+
+    if (src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_BF16) { // LLAMA_BF16_EXACT: the low halves are zero
+        const uint32_t * s = (const uint32_t *) src;
+        uint16_t       * d = (uint16_t *) dst.data();
+        for (int64_t i = 0; i < n_per_row*n_rows; i++) {
+            d[i] = (uint16_t) (s[i] >> 16);
+        }
+        requant_n_done++;
+        requant_bytes_file += src_size;
+        requant_bytes_new  += dst_size;
+        return;
+    }
 
     // LLAMA_TENSOR_REQUANTIZE_CACHE: directory for converted tensors (default $XDG_CACHE_HOME/llama.cpp/requant
     // or ~/.cache/llama.cpp/requant, "0" = off); the file name carries a hash of the whole source tensor
@@ -1800,6 +1857,8 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    std::vector<llama_upload_job> uploads; // LLAMA_LOAD_THREADS
+
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1859,6 +1918,8 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+            } else if (llama_upload_threads() > 0 && !ggml_backend_buffer_is_host(cur->buffer)) {
+                uploads.push_back({cur, 0, data, files.at(weight->idx)->file_id(), weight->offs, n_size});
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
@@ -1942,6 +2003,10 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
+    if (!uploads.empty()) {
+        llama_upload(uploads);
+    }
+
     // free temporary resources used for async uploads
     for (auto * event : events) {
         ggml_backend_event_synchronize(event);
@@ -1968,7 +2033,7 @@ bool llama_model_loader::load_all_data(
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
         if (requant_n_done > 0) {
-            LLAMA_LOG_WARN("%s: LLAMA_TENSOR_REQUANTIZE: %d tensors %.2f MiB -> %.2f MiB in %.0f ms (%d from cache)\n", __func__,
+            LLAMA_LOG_WARN("%s: converted %d tensors, %.2f MiB -> %.2f MiB in %.0f ms (%d from cache)\n", __func__,
                     requant_n_done, requant_bytes_file/(1024.0*1024.0), requant_bytes_new/(1024.0*1024.0), requant_ms, requant_n_cached);
             requant_n_done = 0;
         }

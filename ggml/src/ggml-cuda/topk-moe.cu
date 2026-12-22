@@ -16,6 +16,7 @@ struct topk_moe_config {
     bool use_sqrt_softplus;
     bool with_norm;
     bool delayed_softmax;
+    bool bias_on_logits;
     // norm as sum_rows -> scale_bias(1, eps) -> div (expert_weights_norm_eps, Inkling 2), with the rounding of those
     // kernels: weight k in lane k summed by the same butterfly as sum_rows, sum + eps, true division
     bool  norm_eps;
@@ -132,6 +133,17 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
         wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
     }
 
+    // selection_wt is only needed when bias is present (selection uses wt + bias)
+    // when no bias, we use wt directly for both selection and weight values
+    [[maybe_unused]] float selection_wt[has_bias ? experts_per_thread : 1];
+
+    if constexpr (has_bias) {
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; i++) {
+            selection_wt[i] = wt[i];
+        }
+    }
+
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {
            sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
@@ -154,20 +166,15 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
         }
     }
 
-    // selection_wt is only needed when bias is present (selection uses wt + bias)
-    // when no bias, we use wt directly for both selection and weight values
-    [[maybe_unused]] float selection_wt[has_bias ? experts_per_thread : 1];
-
     if constexpr (has_bias) {
-#pragma unroll
-        for (int i = 0; i < experts_per_thread; i++) {
-            selection_wt[i] = -INFINITY;
-        }
 #pragma unroll
         for (int i = 0; i < n_experts; i += WARP_SIZE) {
             const int expert = i + threadIdx.x;
-            selection_wt[i / WARP_SIZE] =
-                (n_experts % WARP_SIZE == 0 || expert < n_experts) ? wt[i / WARP_SIZE] + bias[expert] : -INFINITY;
+            float     v      = config.bias_on_logits ? selection_wt[i / WARP_SIZE] : wt[i / WARP_SIZE];
+            if (__isnanf(v)) {
+                v = -FLT_MAX;
+            }
+            selection_wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? v + bias[expert] : -INFINITY;
         }
     }
 
@@ -354,6 +361,10 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
             ggml_cuda_kernel_launch(topk_moe_cuda<288, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
+        case 384: // Kolibri 1
+            ggml_cuda_kernel_launch(topk_moe_cuda<384, has_bias>, launch_params,
+                logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+            break;
         case 512:
             ggml_cuda_kernel_launch(topk_moe_cuda<512, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
@@ -407,6 +418,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
+    config.bias_on_logits    = args.logit_bias;
     config.norm_eps          = norm_eps;
     config.norm_eps_val      = norm_eps ? ggml_get_op_params_f32(clamp, 1) : 0.0f;
     if (norm_eps) {
@@ -429,7 +441,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     // must match an instantiation of launch_topk_moe_cuda: a power of 2 up to 512,
     // or one of the non-power-of-2 expert counts of supported models
     const int n_expert = ids->nb[1] / ids->nb[0];
-    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 576) {
+    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 384 && n_expert != 576) {
         return false;
     }
 

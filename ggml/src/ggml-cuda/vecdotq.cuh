@@ -893,11 +893,89 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     return vec_dot_q2_K_q8_1_impl_mmvq(v, u, scales, bq2_K->dm, d8);
 }
 
+// GGML_CUDA_Q3_K_MMVQ_FAST: 1 (default) uses fewer loads and unsigned weights, with the integer sums (and so the floats)
+// of the plain code. The part that depends on y alone is shared by the rows of a block: best with 4 rows per block.
+#ifndef GGML_CUDA_Q3_K_MMVQ_FAST
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#define GGML_CUDA_Q3_K_MMVQ_FAST 0
+#else
+#define GGML_CUDA_Q3_K_MMVQ_FAST 1
+#endif
+#endif
+
+#if GGML_CUDA_Q3_K_MMVQ_FAST
+// n ints from a 2 byte aligned address, each shifted right by `shift` more bits (0..15)
+template <int n>
+static __device__ __forceinline__ void get_ints_b2_shifted(const void * x, uint32_t * out, const int shift) {
+    const uintptr_t  addr = (uintptr_t) x;
+    const uint32_t * x32  = (const uint32_t *) (addr & ~(uintptr_t) 3);
+    const int        s    = (int) (addr & 3)*8 + shift;
+
+    uint32_t lo = x32[0];
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const uint32_t hi = x32[i + 1];
+        out[i] = __funnelshift_r(lo, hi, s);
+        lo = hi;
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1_fast(
+    const block_q3_K * __restrict__ bq3_K, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+    constexpr int vdr = VDR_Q3_K_Q8_1_MMVQ;
+
+    const int upper = QR3_K*(iqs / QI8_1); // 4 for the second 128 weights
+    const int iq8   = iqs % QI8_1;
+
+    uint32_t vl[vdr];
+    uint32_t vh[vdr];
+    uint32_t sc[3];
+    get_ints_b2_shifted<vdr>(bq3_K->qs    + 4*iqs, vl, 0);
+    get_ints_b2_shifted<vdr>(bq3_K->hmask + 4*iq8, vh, upper);
+    // the highest int read here is that of scales[8..11]: inside the block
+    get_ints_b2_shifted<2>(bq3_K->scales, sc, 8*(iq8/(QI8_1/2)) + upper);
+    const uint32_t sc_high = ((uint32_t) get_int_b2(bq3_K->scales, 2)) >> (8*(iq8/(QI8_1/2)) + upper);
+
+    // 6-bit scales of the 4 groups in 16-bit lanes
+    const uint32_t sc01 = (sc[0] & 0x000F000F) | ((sc_high << 4) & 0x00300030);
+    const uint32_t sc23 = (sc[1] & 0x000F000F) | ((sc_high << 2) & 0x00300030);
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR3_K; ++i) {
+        const block_q8_1 * y  = bq8_1 + upper + i;
+        const uint32_t     s2 = i < 2 ? sc01 : sc23;
+        const int          s  = (int) (i % 2 ? s2 >> 16 : s2 & 0xFFFF) - 32;
+
+        // weight = unsigned weight - 4
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < vdr; ++j) {
+            sumi = ggml_cuda_dp4a((int) 0xFCFCFCFC, get_int_b4(y->qs, iq8 + j), sumi);
+        }
+#pragma unroll
+        for (int j = 0; j < vdr; ++j) {
+            const uint32_t high = i < 2 ? vh[j] << (2 - i) : vh[j] >> (i - 2);
+            const uint32_t v    = ((vl[j] >> (2*i)) & 0x03030303) | (high & 0x04040404);
+            sumi = ggml_cuda_dp4a((int) v, get_int_b4(y->qs, iq8 + j), sumi);
+        }
+
+        sumf += __low2float(y->ds) * (sumi * s);
+    }
+
+    return (float) bq3_K->d * sumf;
+}
+#endif // GGML_CUDA_Q3_K_MMVQ_FAST
+
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
     const block_q3_K * bq3_K = (const block_q3_K *) vbq + kbx;
 
+#if GGML_CUDA_Q3_K_MMVQ_FAST
+    return vec_dot_q3_K_q8_1_fast(bq3_K, bq8_1, iqs);
+#else
     const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
     const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
 
@@ -927,6 +1005,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     }
 
     return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
+#endif // GGML_CUDA_Q3_K_MMVQ_FAST
 }
 
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(

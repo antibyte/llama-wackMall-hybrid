@@ -6801,6 +6801,7 @@ enum MoeGatingFunc {
     GATING_FUNC_SIGMOID,
     GATING_FUNC_SOFTMAX_WEIGHT,
     GATING_FUNC_SQRT_SOFTPLUS,
+    GATING_FUNC_SIGMOID_LOGIT_ADD, // selection by logits + bias
 };
 
 struct test_topk_moe : public test_case {
@@ -6844,7 +6845,7 @@ struct test_topk_moe : public test_case {
         ggml_tensor * logits = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         ggml_tensor * probs            =
             (gating_func == GATING_FUNC_SOFTMAX) ? ggml_soft_max(ctx, logits) :
-            (gating_func == GATING_FUNC_SIGMOID) ? ggml_sigmoid(ctx, logits) :
+            (gating_func == GATING_FUNC_SIGMOID || gating_func == GATING_FUNC_SIGMOID_LOGIT_ADD) ? ggml_sigmoid(ctx, logits) :
             (gating_func == GATING_FUNC_SQRT_SOFTPLUS) ? ggml_sqrt(ctx, ggml_softplus(ctx, logits)) : logits;
         ggml_set_name(probs, "probs");
 
@@ -6852,7 +6853,7 @@ struct test_topk_moe : public test_case {
         if (bias_probs) {
             ggml_tensor * exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
             ggml_set_name(exp_probs_b, "exp_probs_b");
-            selection_probs = ggml_add(ctx, probs, exp_probs_b);
+            selection_probs = ggml_add(ctx, gating_func == GATING_FUNC_SIGMOID_LOGIT_ADD ? logits : probs, exp_probs_b);
             ggml_set_name(selection_probs, "selection_probs");
         }
 
@@ -7866,6 +7867,29 @@ struct test_flash_attn_ext : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT where query j sees only the n_window keys up to kv*(j + 1)/nb: a wide batch with a sliding window
+struct test_flash_attn_ext_window : public test_flash_attn_ext {
+    const int64_t n_window;
+
+    std::string vars() override { return test_flash_attn_ext::vars() + "," + VAR_TO_STR(n_window); }
+
+    test_flash_attn_ext_window(int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb, int64_t n_window, ggml_type type)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type, type), n_window(n_window) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        GGML_ASSERT(m && m->type == GGML_TYPE_F16);
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (size_t i = 0; i < data.size(); i++) {
+            const int64_t k    = i % m->ne[0];
+            const int64_t last = kv*((i/m->ne[0]) % m->ne[1] + 1)/nb - 1;
+            data[i] = ggml_fp32_to_fp16(k <= last && k > last - n_window ? 0.0f : -INFINITY);
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
     }
 };
 
@@ -10721,6 +10745,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // mixed quant and Q1_0 test cases
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_window(128, 8, {6, 1}, 4096, 1024, 513, type));
+        test_cases.emplace_back(new test_flash_attn_ext_window(128, 4, {1, 1}, 2048, 1030, 100, type));
+        test_cases.emplace_back(new test_flash_attn_ext_window( 64, 4, {4, 2}, 1536, 1100, 700, type));
+    }
 
     // one query with an F32 mask per head (Inkling 2 decode), GQA 2-4 for GGML_CUDA_FA_VEC_GQA
     for (int64_t gqa : {1, 2, 3, 4}) {
@@ -10846,7 +10875,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, m, 768, 2048, true, 16, 8, true));
     }
 
-    for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
+    for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS,
+            GATING_FUNC_SIGMOID_LOGIT_ADD}) {
         for (bool with_norm : {false, true}) {
             for (bool bias_probs : {false, true}) {
                 for (float scale_w : {0.0f, 2.0f}) {
@@ -10860,6 +10890,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({160, 4, 1, 1}, 160, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({256, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by DeepSeek-V4
                     test_cases.emplace_back(new test_topk_moe({288, 22, 1, 1}, 8, with_norm, bias_probs, gate, scale_w)); // Used by StepFun 3.7
+                    test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, with_norm, bias_probs, gate, scale_w)); // Used by Kolibri 1
+                    test_cases.emplace_back(new test_topk_moe({384, 22, 1, 1}, 6, with_norm, bias_probs, gate, scale_w));
                 }
             }
         }

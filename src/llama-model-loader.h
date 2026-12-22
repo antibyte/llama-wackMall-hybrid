@@ -119,6 +119,11 @@ struct llama_model_loader {
     double requant_ms         = 0.0;
 
     ggml_type requant_rule_for(const ggml_tensor * t_meta, int flags);
+
+    // LLAMA_BF16_EXACT=1: a matrix of the file that is F32, but holds only BF16 values, is BF16 on the device (routers
+    // of a BF16 checkpoint). The products stay the same, bit for bit, with half the memory and bandwidth.
+    bool bf16_exact(const ggml_tensor * t_meta, int flags);
+    bool bf16_exact_ahead = false;
     void      requant_load(ggml_tensor * cur, ggml_type src_type, const uint8_t * src, size_t src_size,
                            std::vector<uint8_t> & dst);
 

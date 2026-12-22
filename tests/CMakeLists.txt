@@ -335,6 +335,11 @@ target_link_libraries(test-sched-weight-reader PRIVATE ggml)
 target_compile_features(test-sched-weight-reader PRIVATE cxx_std_17)
 llama_test(test-sched-weight-reader)
 
+add_executable(test-queue-ahead-free test-queue-ahead-free.cpp)
+target_link_libraries(test-queue-ahead-free PRIVATE ggml)
+target_compile_features(test-queue-ahead-free PRIVATE cxx_std_17)
+llama_test(test-queue-ahead-free)
+
 add_executable(test-moe-iq-repack
     test-moe-iq-repack.cpp
 )

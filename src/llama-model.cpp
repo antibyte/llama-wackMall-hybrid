@@ -2135,6 +2135,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
+    if (ml.use_mmap) {
+        std::vector<int> fds;
+        for (const auto & file : ml.files) {
+            fds.push_back(file->file_id());
+        }
+        llama_expert_pages::drop_other_files(fds);
+    }
+
     // load tensor data
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {

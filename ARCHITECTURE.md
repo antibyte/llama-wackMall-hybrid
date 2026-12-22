@@ -124,6 +124,20 @@ LLAMA_EXPERT_FADVISE=1. Built on it:
   read only those experts. Cached experts come from the page cache, the others
   from the disk with O_DIRECT, so a long prompt does not displace the cache.
 
+f) LOADING THE GPU WEIGHTS (mmap mode). LLAMA_LOAD_THREADS=N (default 0: copies
+from the mapping) uploads the dense weights and the hot experts in 4 MiB parts:
+N threads read them with O_DIRECT, parts that are already in the page cache are
+copied from the mapping (src/llama-direct-upload.h). The weights do not pass
+through the page cache, which keeps it free for the cold experts.
+LLAMA_BF16_EXACT=1 (default 0) stores F32 matrices on the GPU as BF16 when the
+low 16 bits of every value are zero. The routers of many MoE files are BF16
+values written as F32: half the memory and bandwidth, bit-identical results.
+
+g) REUSE OF A RESTORED PROMPT. LLAMA_SERVER_APPEND_REUSE=1 (default) keeps the
+cached prompt when the new one only extends it and the memory ends exactly
+there. Nothing is rolled back then, so models with a sliding window need no
+checkpoint after a slot restore.
+
 ## 4. Hardware-aware auto-fit
 
 Three-stage init at context creation:

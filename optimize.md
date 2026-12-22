@@ -1,3 +1,53 @@
+# Bienenelfe 1.1: zurueck auf Q4_K_M, Seitencache je Experte, Eingaben auf der GPU vom 2026-12-22
+
+Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, NVMe an PCIe 3 x4. Profil Performance mit Turbo, 64k Kontext, greedy, KV q8_0. "Bisher" ist `build-main-sm75` mit dem Rezept vom 2026-12-11 (Q3_K_M, 18 GiB RAM-Sperre), "Neu" dieser Stand. Kalt: eigener Server mit leerem Dateicache, 3 Prompts x 160 Tokens. Warm: dieselben Prompts nach einem ersten Prompt.
+
+| Fall, Tokens/s | Bisher, Q3_K_M | Neu, Q3_K_M | Neu, Q4_K_M |
+|---|---:|---:|---:|
+| Antwort kalt | 25,7 bis 27,6 | 34,5 | 31,3 bis 31,6 |
+| Antwort warm | - | 39 bis 45 | 33 bis 39 |
+| Antwort nach 10,7k Tokens Eingabe | 24,2 | - | 23,6 |
+| Eingabe 4,1k Tokens | 93 bis 100 | 402 | 334 bis 405 |
+| Eingabe 10,7k Tokens | 118 | 304 | 295 bis 334 |
+| Eingabe 26k Tokens | - | - | 228 bis 241 (108 bis 115 s) |
+| Eingabe 56k Tokens | 71 bis 84 (58k, gemessen am 2026-12-11) | - | 171 (330 s) |
+| Start bis bereit | 40 bis 52 s | 4 s | 5 s |
+
+Die allererste Antwort nach dem Laden liest noch viel von der SSD (22 bis 28 Tokens/s), dafuer entfallen 35 bis 47 s Wartezeit fuer die RAM-Sperre. Nach langen Eingaben ist die Antwort so schnell wie bisher, nicht schneller.
+
+Q4_K_M ist die bessere Datei: KLD 0,037 (Eigenrauschen des Modells) gegen 0,088, PPL 2,6 % kleiner, deutsche Aufgaben 8/8 gegen 7/8 (gemessen am 2026-12-11). Sie ist mit den neuen Wegen schneller als Q3_K_M vorher. Deshalb steht sie wieder im Rezept.
+
+Die elf Tage alte Q4-Datei liest beim Streaming schlechter als eine frische Kopie: 26,1 statt 31,6 Tokens/s, gleiche Texte.
+
+## Was neu ist
+
+- **`LLAMA_LOAD_THREADS=8`**: Die Gewichte fuer die GPU lesen acht Threads mit `O_DIRECT` am Dateicache vorbei. Bereit nach 4 statt 12 s, und der Cache bleibt fuer die kalten Experten frei. Was schon im Cache liegt, kommt von dort.
+- **`LLAMA_BF16_EXACT=1`**: Die Router stehen als F32 in der Datei, enthalten aber nur BF16-Werte. Als BF16 brauchen sie die Haelfte (180 -> 90 MiB), bitgleich. Dasselbe gilt fuer Qwen4, Qwen3.6, Ling 3 flash, Ling tiny und Inkling 2.
+- **`GGML_CUDA_TOPK_MOE_LOGIT_BIAS=1`** (+3 % warm): Die Router-Fusion kennt jetzt 384 Experten und den Bias auf den Logits.
+- **`GGML_CUDA_FA_KV_MIN=1`** (4k-Eingabe 350 -> 402 Tokens/s): In den Schichten mit gleitendem Fenster rechnet der Attention-Kernel nicht mehr ueber die maskierten Zellen vor dem Fenster. `GGML_CUDA_FA_KV_SCAN_MIN_Q` (1024) ist die Zahl der Abfragen, ab der sich der Blick auf die Maske lohnt.
+- **Q3_K-Matvec auf der GPU** (`GGML_CUDA_Q3_K_MMVQ_FAST`, beim Bauen, Standard 1): weniger Ladebefehle, vorzeichenlose Gewichte und ein Teil, den sich die Zeilen eines Blocks teilen. Mit `GGML_CUDA_MMVQ_Q3_K_NCOLS1_ROWS=4` im Mikrobenchmark 59 -> 44 us, bitgleich. Betrifft nur Q3_K-Dateien. Bei Q4_K ist der Kernel mit 250 GB/s schon am Speicherlimit.
+- **Aus der Ling- und Inkling-Runde uebernommen**: Seitencache je Experte statt RAM-Sperre, verteiltes Lesen, Pipeline je Experte, Eingaben auf der GPU mit Lesestrecke, verliehener Speicher, mitlaufende heisse Experten, GPU-Fusionen.
+- **Aufraeumen fremder Modelldateien** laeuft jetzt neben dem Laden statt davor.
+- **BF16-Gewichte rechnen auf Karten ohne Tensor-Kerne in F32**: cuBLAS rundete vorher auch den zweiten Faktor auf BF16. Qwen4 und Inkling 2 enthalten solche Gewichte, ihre Greedy-Texte weichen deshalb teils vom alten Build ab (2 von 3 und 1 von 3 Prompts). Mit der alten Bedingung sind sie gleich, die Geschwindigkeit ist gleich. Ling 3 flash liefert dieselben Texte.
+
+## Vier Fehler, die dabei auffielen
+
+- **Stillstand mit `GGML_SCHED_QUEUE_AHEAD=1`** (einmal in vielen Laeufen): Die GPU wartet auf ein Signal des Hosts, gleichzeitig gab ein Hilfsthread den Lesepuffer frei. `cudaFreeHost` und `cudaFree` warten auf eine ruhende GPU und halten dabei den Treiber fest, also kam das Signal nie. Eine Sperre im CUDA-Backend trennt beides. `test-queue-ahead-free` (neu) steht ohne sie nach 178 Durchlaeufen still, mit ihr laufen 18000 durch. Der Fehler braucht den Knopf und die Lesestrecke zusammen. Die Live-Rezepte nutzten nur eins davon: Qwen4 den Knopf, Ling 3 flash die Lesestrecke.
+- **Zurueckgeladener Prompt-Anfang blieb ungenutzt** (`LLAMA_SERVER_APPEND_REUSE`, Standard 1): Eine Slot-Datei enthaelt bei gleitendem Fenster nur das Fenster. Der Server hielt das fuer unvollstaendig und rechnete alles neu, in agollm rund 8 s je neuem Chat. Verlaengert der neue Prompt den Stand nur, bleibt er jetzt erhalten.
+- **Absturz bei knappem GPU-Speicher**: Konnte cuBLAS sich nicht mehr einrichten, brach der Server ab. Jetzt gilt das wie ein voller Speicherpool.
+- **Voller Pool waehrend einer Eingabe**: Der Server fiel auf 64er-Bloecke zurueck (33 Tokens/s). Jetzt halbiert er den Block (189 Tokens/s statt 241).
+
+Damit das bei Bloecken von 4096 Tokens gar nicht erst vorkommt, bleiben 500 MiB frei (`LLAMA_EXPERT_VRAM_RESERVE_MIB`), und ein eigener Rechenpuffer muss 256 MiB uebrig lassen (`LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB`). Mit 420 MiB fehlten nach 56k Tokens 40 MiB fuer die Antwort.
+
+## Verworfen
+
+| Variante | Ergebnis |
+|---|---|
+| Experten der naechsten Schicht vorauslesen (`LLAMA_EXPERT_PAGE_PREFETCH` 8 / 4) | erste Antwort +4 %, danach -2 bis -3 % |
+| Umplanen alle 16 Tokens, schnellere Amortisation, anderer Zerfall im Seitencache | im Rauschen |
+| Sampling auf der GPU, KV in F16 | kein Gewinn |
+| Lesestrecke mit 8 Threads und 768 MiB | gleich schnell |
+
 # Ling 3.0 flash: Seitencache je Experte, verteiltes Lesen, Eingaben auf der GPU vom 2026-12-22
 
 Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, NVMe an PCIe 3 x4. Profil Performance mit Turbo, 32k Kontext, greedy, je Lauf ein eigener Server mit kaltem Dateicache. Das Modell (52,7 GiB) ist groesser als der RAM. "Live" ist `workers/llama` (fork `ead782c63`) mit dem bisherigen Rezept, "Neu" dieser Stand mit den Schaltern aus `start-ling-3-flash.sh`.

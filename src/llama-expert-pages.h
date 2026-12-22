@@ -19,7 +19,7 @@ struct llama_model;
 //   LLAMA_EXPERT_PAGES_DECAY        weight of a use after each token, default 0.99
 //   LLAMA_EXPERT_PAGES_PRIOR        weight of the heat file in the expected use, default 0.3
 //   LLAMA_EXPERT_PAGES_WARM_GIB     read the experts with the highest heat at startup, up to this size, default 0
-//   LLAMA_EXPERT_PAGES_DROP_DIRS    dir[:dir]: at startup, files of 64 MiB and more below these directories leave the page
+//   LLAMA_EXPERT_PAGES_DROP_DIRS    dir[:dir]: at the start, files of 64 MiB and more below these directories leave the page
 //                                   cache unless a process maps them, default none. After a switch from another large
 //                                   model the kernel would keep its pages and reclaim the new ones first.
 //   LLAMA_EXPERT_PAGES_IO_THREADS   threads that read the predicted experts of the next layer, default 2
@@ -43,6 +43,9 @@ struct layer {
 };
 
 bool requested();
+
+// LLAMA_EXPERT_PAGES_DROP_DIRS, in a thread of its own while the weights load: fds are the files of the model
+void drop_other_files(const std::vector<int> & fds);
 
 void init(const llama_model & model, std::vector<layer> && layers);
 

@@ -9,6 +9,7 @@ struct ggml_cuda_topk_moe_args {
     bool softmax{};
     bool delayed_softmax{};
     bool prob_bias{};
+    bool logit_bias{}; // prob_bias: the bias is added to the logits, not to the probabilities
     bool norm{};
     bool scale{};
     bool norm_eps{}; // the norm adds eps (scale_bias(1, eps)) instead of a clamp

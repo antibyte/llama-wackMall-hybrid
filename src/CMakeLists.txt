@@ -22,6 +22,7 @@ add_library(llama
             llama-expert-lookahead.cpp
             llama-expert-lookahead-metrics.cpp
             llama-expert-placement.cpp
+            llama-direct-upload.cpp
             llama-expert-pages.cpp
             llama-expert-tier.cpp
             llama-grammar.cpp

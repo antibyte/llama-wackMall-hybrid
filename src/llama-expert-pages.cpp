@@ -389,22 +389,18 @@ static double cached_gib() {
 }
 
 // the page cache of other models, see LLAMA_EXPERT_PAGES_DROP_DIRS
-static void drop_other_files(const state & s) {
-    const char * dirs = getenv("LLAMA_EXPERT_PAGES_DROP_DIRS");
-    if (!dirs || !dirs[0]) {
-        return;
-    }
-    std::set<std::pair<dev_t, ino_t>> own;
-    struct stat st;
-    for (const layer & L : s.layers) {
-        for (const ggml_tensor * w : L.weights) {
-            int fd = -1;
-            uint64_t offset = 0;
-            if (g_resolver(w->data, &fd, &offset) && fstat(fd, &st) == 0) {
-                own.insert({st.st_dev, st.st_ino});
-            }
+static std::atomic<bool> g_drop_quit{false};
+static struct drop_thread : std::thread {
+    ~drop_thread() { // a load that failed never reaches the helper thread
+        g_drop_quit = true;
+        if (joinable()) {
+            join();
         }
     }
+} g_drop_thread;
+
+static void drop_main(const std::string & dirs, const std::set<std::pair<dev_t, ino_t>> & own) {
+    struct stat st;
     const double  before = cached_gib();
     const int64_t t0     = time_ms();
     int n_files = 0;
@@ -413,7 +409,7 @@ static void drop_other_files(const state & s) {
         std::error_code ec;
         const auto opts = std::filesystem::directory_options::skip_permission_denied;
         for (auto it = std::filesystem::recursive_directory_iterator(dir, opts, ec);
-                !ec && it != std::filesystem::recursive_directory_iterator() && !s.quit.load(std::memory_order_relaxed); it.increment(ec)) {
+                !ec && it != std::filesystem::recursive_directory_iterator() && !g_drop_quit.load(std::memory_order_relaxed); it.increment(ec)) {
             if (stat(it->path().c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (64 << 20) || own.count({st.st_dev, st.st_ino})) {
                 continue;
             }
@@ -427,6 +423,28 @@ static void drop_other_files(const state & s) {
     }
     fprintf(stderr, "expert_pages: %d other model files left the page cache (%.1f GiB in %.1f s)\n", n_files,
             std::max(0.0, before - cached_gib()), (double) (time_ms() - t0)/1e3);
+}
+
+void drop_other_files(const std::vector<int> & fds) {
+    const char * dirs = getenv("LLAMA_EXPERT_PAGES_DROP_DIRS");
+    if (!requested() || !dirs || !dirs[0] || g_drop_thread.joinable()) {
+        return;
+    }
+    std::set<std::pair<dev_t, ino_t>> own;
+    struct stat st;
+    for (const int fd : fds) {
+        if (fstat(fd, &st) == 0) {
+            own.insert({st.st_dev, st.st_ino});
+        }
+    }
+    g_drop_quit = false;
+    static_cast<std::thread &>(g_drop_thread) = std::thread(drop_main, std::string(dirs), own);
+}
+
+static void drop_join() {
+    if (g_drop_thread.joinable()) {
+        g_drop_thread.join();
+    }
 }
 
 static void warm_expert(state & s, size_t i) {
@@ -481,10 +499,12 @@ void prefetch(const void * weight, const float * logits, const int32_t * cold, i
     const int n_groups = std::max(1, (int) s->model->hparams.n_expert_groups);
     const int n_in     = s->n_expert/n_groups;
     const int n_used   = std::min(n_groups, std::max(1, (int) s->model->hparams.n_group_used));
+    // the router adds the bias to the probabilities or to the logits
+    const bool    on_logits = s->model->hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID_LOGIT_ADD;
     std::vector<float> & prob = s->prob;
     prob.resize(s->n_expert);
     for (int e = 0; e < s->n_expert; e++) {
-        prob[e] = bias ? 1.0f/(1.0f + std::exp(-logits[e])) + L.bias[e] : logits[e];
+        prob[e] = !bias ? logits[e] : (on_logits ? logits[e] : 1.0f/(1.0f + std::exp(-logits[e]))) + L.bias[e];
     }
     float limit = -INFINITY;
     std::vector<float> & sums = s->group_sum;
@@ -912,7 +932,7 @@ void attach_reader(ggml_backend_sched_t sched) {
 }
 
 static void helper_main(state & s) {
-    drop_other_files(s);
+    drop_join(); // the warm-up needs the room
     drop_device_weights(s);
 
     std::vector<uint32_t> warm;
@@ -1063,6 +1083,7 @@ void stop(const llama_model * model) {
     if (!g_state || (model && g_state->model != model)) {
         return;
     }
+    g_drop_quit = true;
     g_hook_state.store(nullptr, std::memory_order_release);
     g_state->quit = true;
     g_state->cv.notify_all();
@@ -1109,6 +1130,7 @@ void stop(const llama_model * model) {
 
 #else
 
+void drop_other_files(const std::vector<int> &) {}
 void init(const llama_model &, std::vector<layer> &&) {}
 bool active() { return false; }
 void prefetch(const void *, const float *, const int32_t *, int) {}

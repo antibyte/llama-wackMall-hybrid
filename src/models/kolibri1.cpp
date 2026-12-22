@@ -490,11 +490,15 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
 
     // Predicts the routing of a later layer from this layer's residual stream:
     // the target layer's ffn_norm weight and router on the current hidden state.
-    auto build_predicted_experts = [&](ggml_tensor * source, int target_layer, int top_m) {
+    // logits_only: the raw router logits, the page cache adds the bias and selects.
+    auto build_predicted_experts = [&](ggml_tensor * source, int target_layer, int top_m, bool logits_only = false) {
         const auto & target = model.layers[target_layer];
         ggml_tensor * predictor_input = build_norm(source, target.ffn_norm, NULL, LLM_NORM_RMS, target_layer);
         ggml_tensor * logits = build_lora_mm(target.ffn_gate_inp, predictor_input);
         ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
+        if (logits_only) {
+            return logits;
+        }
         logits = ggml_add(ctx0, logits, target.ffn_exp_probs_b);
         cb(logits, "lookahead_logits", target_layer);
         return ggml_argsort_top_k(ctx0, logits, top_m);
@@ -597,7 +601,8 @@ llama_model_kolibri1::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_tensor * page_prefetch = nullptr;
         if (prefetch_top_m > 0 && il + 1 < n_layer && (uint32_t) (il + 1) >= hparams.n_layer_dense_lead) {
             const auto & next = model.layers[il + 1];
-            ggml_tensor * predicted = build_predicted_experts(ffn_inp, il + 1, prefetch_top_m);
+            ggml_tensor * predicted = build_predicted_experts(ffn_inp, il + 1, prefetch_top_m,
+                    llama_expert_tier::page_prefetch_wants_logits());
             cb(predicted, "page_prefetch_ids", il + 1);
             page_prefetch = llama_expert_tier::build_page_prefetch(ctx0,
                     next.ffn_gate_exps, next.ffn_up_exps, next.ffn_down_exps, predicted);

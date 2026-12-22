@@ -829,10 +829,13 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     }
 }
 
+// The keys the mask lets a tile of ncols1 queries see: [tile] end of the range, [n_tiles + tile] its first key.
+// align = 0: the end is a multiple of FATTN_KQ_STRIDE and the range starts at 0, otherwise the end is the last visible
+// key rounded up to a multiple of align. With a sliding window most keys lie before the range.
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33, const int align) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -874,16 +877,59 @@ static __global__ void flash_attn_mask_to_KV_max(
         }
     }
 
+    int KV_min = 0;
+    int KV_end = KV_max_sj + FATTN_KQ_STRIDE;
+    if (align > 0 && KV_max_sj >= 0) {
+        // first and last visible key of a stride over all threads
+        __shared__ int range[2];
+        auto visible = [&](const int k0) {
+            if (tid == 0) {
+                range[0] = INT_MAX;
+                range[1] = -1;
+            }
+            __syncthreads();
+            int first = INT_MAX;
+            int last  = -1;
+#pragma unroll
+            for (int j = 0; j < ncols1; ++j) {
+                const float2 tmp = __half22float2(mask[j*s31 + k0/2 + tid]);
+                if (!isinf(tmp.y)) {
+                    first = min(first, k0 + 2*tid + 1);
+                    last  = max(last,  k0 + 2*tid + 1);
+                }
+                if (!isinf(tmp.x)) {
+                    first = min(first, k0 + 2*tid);
+                    last  = max(last,  k0 + 2*tid);
+                }
+            }
+            if (last >= 0) {
+                atomicMin(&range[0], first);
+                atomicMax(&range[1], last);
+            }
+            __syncthreads();
+        };
+        visible(KV_max_sj);
+        KV_end = min(KV_end, (range[1]/align + 1)*align);
+        for (int k0 = 0; k0 <= KV_max_sj; k0 += FATTN_KQ_STRIDE) {
+            visible(k0);
+            const int first = range[0];
+            __syncthreads();
+            if (first != INT_MAX) {
+                KV_min = first;
+                break;
+            }
+        }
+    }
+
     // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
     // If the break was triggered it's the lower edge of the tile with the first non-masked values.
     // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
-    KV_max_sj += FATTN_KQ_STRIDE;
-
     if (threadIdx.x != 0) {
         return;
     }
 
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
+    KV_max[sequence*ne31 + jt] = KV_end;
+    KV_max[(gridDim.y + sequence)*ne31 + jt] = KV_min;
 }
 
 template<int D, int ncols1, int ncols2> // D == head size
@@ -1287,8 +1333,10 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths. An indexed bias costs per key, so its causal
     //     prefill chunks (fewer than 1024 queries) scan too, if the mask has the ncols1 rows of every tile.
+    // GGML_CUDA_FA_KV_SCAN_MIN_Q: queries from which the scan runs, default 1024
+    static const int64_t scan_min_q = getenv("GGML_CUDA_FA_KV_SCAN_MIN_Q") ? atoi(getenv("GGML_CUDA_FA_KV_SCAN_MIN_Q")) : 1024;
     if (!ext && mask && mask->type == GGML_TYPE_F16 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
-            (Q->ne[1] >= 1024 || Q->ne[3] > 1 || (has_bias && mask->ne[1] >= int64_t(ntiles_x)*ncols1))) {
+            (Q->ne[1] >= scan_min_q || Q->ne[3] > 1 || (has_bias && mask->ne[1] >= int64_t(ntiles_x)*ncols1))) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1298,10 +1346,14 @@ void launch_fattn(
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
 
-        KV_max.alloc(ne_KV_max);
+        // GGML_CUDA_FA_KV_MIN: 1 (default) also skips the keys before the first visible one, which is most of the work of
+        // a wide batch with a sliding window. The skipped keys add exact zeros.
+        static const bool kv_min = getenv("GGML_CUDA_FA_KV_MIN") == nullptr || atoi(getenv("GGML_CUDA_FA_KV_MIN")) != 0;
+
+        KV_max.alloc(2*ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33, kv_min ? nbatch_fa : 0);
         CUDA_CHECK(cudaGetLastError());
     }
 

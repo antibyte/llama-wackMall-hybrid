@@ -1546,7 +1546,16 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle(int device) {
         if (cublas_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device]));
+            const cublasStatus_t status = cublasCreate(&cublas_handles[device]);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (status == CUBLAS_STATUS_ALLOC_FAILED) {
+                // no device memory left: fail the graph like a full pool, the caller may retry with a smaller ubatch
+                cublas_handles[device] = nullptr;
+                GGML_LOG_ERROR("%s: no device memory for the cuBLAS handle\n", __func__);
+                throw std::bad_alloc();
+            }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            CUBLAS_CHECK(status);
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device], CUBLAS_TF32_TENSOR_OP_MATH));
         }
         return cublas_handles[device];

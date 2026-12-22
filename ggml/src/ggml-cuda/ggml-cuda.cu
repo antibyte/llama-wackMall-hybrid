@@ -2047,6 +2047,10 @@ void ggml_backend_cuda_context::cublas_set_stream(int device, cudaStream_t strea
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
+// Freeing device or pinned memory waits until the device is idle and blocks other driver calls meanwhile. While a stream
+// waits for the host (ggml_backend_cuda_flag_wait) that never happens, when the thread that has to set the flag needs the
+// driver too. The mutex is held from the wait to the flag, buffers of other threads are freed before or after.
+static std::mutex ggml_cuda_host_wait_mutex;
 
 // cuda buffer
 
@@ -2073,6 +2077,7 @@ struct ggml_backend_cuda_buffer_context {
     ~ggml_backend_cuda_buffer_context() {
 #if defined(GGML_USE_VMM)
         if (chunk_size > 0) {
+            std::lock_guard<std::mutex> lock(ggml_cuda_host_wait_mutex);
             for (size_t i = 0; i < n_maps; ++i) {
                 CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr + i*chunk_size, chunk_size));
             }
@@ -2090,6 +2095,7 @@ struct ggml_backend_cuda_buffer_context {
         if (!owned) {
             return;
         }
+        std::lock_guard<std::mutex> lock(ggml_cuda_host_wait_mutex);
         CUDA_CHECK(cudaFree(dev_ptr));
         if (ggml_cuda_mem_trace_enabled()) {
             g_cuda_trace_buffers -= (int64_t) size;
@@ -2754,6 +2760,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_wait_mutex);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -3151,7 +3158,8 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         compute_type = GGML_TYPE_F32;
     }
     // cuBLAS picks HMMA kernels for FP16 GEMMs, which are ~5x slower than SGEMM without tensor cores
-    if (compute_type == GGML_TYPE_F16 && ggml_cuda_info().devices[ctx.device].slow_mma) {
+    // and BF16 products round the other factor, which only pays with tensor cores
+    if ((compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16) && ggml_cuda_info().devices[ctx.device].slow_mma) {
         compute_type = GGML_TYPE_F32;
     }
 
@@ -4493,6 +4501,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.softmax         = false;
     args.delayed_softmax = false;
     args.prob_bias       = false;
+    args.logit_bias      = false;
     args.norm            = false;
 
     const int      n_nodes = cgraph->n_nodes;
@@ -4538,6 +4547,16 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         // src of bias add is the unreshaped probs (-2 instead of -1)
         if (nodes[node_idx]->op == GGML_OP_ADD && nodes[node_idx]->src[0] == nodes[node_idx - 2]) {
             args.prob_bias = true;
+            node_idx++;
+        } else if (args.sigmoid && nodes[node_idx]->op == GGML_OP_ADD && nodes[node_idx]->src[0] == nodes[node_idx - 2]->src[0]) {
+            // GGML_CUDA_TOPK_MOE_LOGIT_BIAS: 1 (default) also fuses the selection by logits + bias (Kolibri 1)
+            static const bool logit_bias_on = getenv("GGML_CUDA_TOPK_MOE_LOGIT_BIAS") == nullptr || atoi(getenv("GGML_CUDA_TOPK_MOE_LOGIT_BIAS")) != 0;
+            const ggml_tensor * b = nodes[node_idx]->src[1];
+            if (!logit_bias_on || b->type != GGML_TYPE_F32 || ggml_nelements(b) != nodes[node_idx]->ne[0] || !ggml_is_contiguous(b)) {
+                return false;
+            }
+            args.prob_bias  = true;
+            args.logit_bias = true;
             node_idx++;
         }
         // RESHAPE/ADD -> ARGSORT
@@ -8813,9 +8832,11 @@ static uint32_t ggml_backend_cuda_flag_wait(ggml_backend_t backend) {
     if (ticket == 0) {
         ticket = 1; // the comparison is cyclic, 0 only marks "not supported"
     }
+    ggml_cuda_host_wait_mutex.lock(); // until ggml_backend_cuda_flag_set, on the same thread
     // no fallback for GPUs without stream memory operations
     if (cuStreamWaitValue32((CUstream) cuda_ctx->stream(), (CUdeviceptr) cuda_ctx->host_flag_dev, ticket,
                 CU_STREAM_WAIT_VALUE_GEQ) != CUDA_SUCCESS) {
+        ggml_cuda_host_wait_mutex.unlock();
         GGML_LOG_WARN("%s: the device cannot wait on host memory, nothing is queued ahead\n", __func__);
         cuda_ctx->host_flag_failed = true;
         return 0;
@@ -8829,6 +8850,7 @@ static void ggml_backend_cuda_flag_set(ggml_backend_t backend, uint32_t ticket) 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     *cuda_ctx->host_flag = ticket;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    ggml_cuda_host_wait_mutex.unlock();
 }
 
 static ggml_backend_queue_ahead_i ggml_backend_cuda_queue_ahead = {
