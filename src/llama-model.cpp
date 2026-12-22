@@ -1,3 +1,4 @@
+#include "llama-expert-pages.h"
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -1080,6 +1081,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_expert_pages::stop(this);
     for (auto * lora : loras) {
         delete lora;
     }

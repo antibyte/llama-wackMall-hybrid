@@ -447,6 +447,13 @@ sentinel-byte readback is not implemented in this MVP.
 
 ### Physical prefill ubatch sizing
 
+`LLAMA_CMOE_PREFILL_MIN_TOKENS` (default four times the decode ubatch) is the
+prompt length above which the server uses the prefill ubatch. When a prefill
+graph runs out of GPU memory after its reserve fit, the server halves the
+prefill ubatch and restarts the prompt (`LLAMA_CMOE_PREFILL_STEPDOWN=1`).
+`GGML_SCHED_PREFETCH_BIND=1` (default `0`) places the expert copies of a prompt
+graph in the lent slot 0, so the compute buffer does not hold a second one.
+
 `LLAMA_CMOE_BATCH` and `LLAMA_CMOE_UBATCH` configure maximum logical and
 physical graph sizes. They do not pad a one-token decode or an MTP verify graph
 to that maximum. The same context can therefore process prompt chunks with a

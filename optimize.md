@@ -1,3 +1,61 @@
+# Ling 3.0 flash: Seitencache je Experte, verteiltes Lesen, Eingaben auf der GPU vom 2026-12-22
+
+Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, NVMe an PCIe 3 x4. Profil Performance mit Turbo, 32k Kontext, greedy, je Lauf ein eigener Server mit kaltem Dateicache. Das Modell (52,7 GiB) ist groesser als der RAM. "Live" ist `workers/llama` (fork `ead782c63`) mit dem bisherigen Rezept, "Neu" dieser Stand mit den Schaltern aus `start-ling-3-flash.sh`.
+
+| Fall, Tokens/s | Live | Live, frische Datei | Neu, frische Datei |
+|---|---:|---:|---:|
+| Antwort, 3 kurze Prompts x 200 | 11,1 | 12,3 | 19,1 / 19,4 |
+| Antwort nach 4,3k Tokens Eingabe | 11,1 | 12,2 | 18,2 / 18,2 |
+| Eingabe 216 Tokens | 16,9 | - | 35,8 / 35,7 |
+| Eingabe 4,3k Tokens | 31,7 (136 s) | 29,0 | 221,8 / 222,3 (19 s) |
+| Eingabe 12,3k Tokens | - | - | 228 (54 s) |
+| Eingabe 30,0k Tokens | - | - | 168 (179 s) |
+
+Die Antworten nach 4,3k sind in den Live-Spalten 200 und 100 Tokens lang. Am selben Tag lief der Live-Stand mit der alten Datei auch schon mit 7,9 Tokens/s (go, code, explain, sql x 160). Den Unterschied habe ich nicht untersucht, dazwischen wurde die Datei einmal ganz gelesen.
+
+Eingaben unter 128 Tokens bleiben auf der CPU (13 bis 27 Tokens/s).
+
+## Alte Dateien liest diese SSD langsam
+
+Die fuenf Wochen alte Modelldatei kam mit 190 bis 900 MB/s von der SSD, eine byteweise Kopie mit 3,7 GB/s, auch noch nach drei Stunden. Andere alte Modelldateien liegen bei 200 bis 560 MB/s. Bei Modellen, die staendig von der SSD lesen, lohnt es sich, die Datei neu zu schreiben: mit `dd` kopieren, mit `cmp` vergleichen, umbenennen.
+
+## Woher der Gewinn kommt
+
+- **`GGML_CPU_EXPERT_READ_SPREAD=1`** (+20 bis 26 % Antwort): Vorher stellte ein Thread alle Leseauftraege eines Experten nacheinander, und ein fehlender Experte hielt alle auf. Jetzt teilen sich die Threads die Auftraege in Stuecken von 128 KiB, und die Experten im RAM rechnen zuerst.
+- **`LLAMA_EXPERT_PAGES=1`** (+12 %, mit Vorwaermen +16 %): Der Kernel verwirft einzelne Seiten von 4 KiB. Von 20480 Experten lagen 7900 nur teilweise im RAM, das waren 6 bis 7 GB ohne Nutzen. Ein Hilfsthread raeumt jetzt ganze Experten weg, der mit der kleinsten erwarteten Nutzung zuerst. Das ersetzt die RAM-Sperre von 12 GiB. Braucht ein anderes Programm Speicher, gibt er nach.
+- **`LLAMA_EXPERT_PAGES_DROP_DIRS`**: Nach dem Wechsel von einem anderen grossen Modell behielt der Kernel dessen Seiten und verwarf die neuen (16 statt 20 Tokens/s). Beim Start verlassen deshalb unbenutzte Modelldateien den Cache.
+- **`LLAMA_EXPERT_PAGE_PREFETCH=8`** (+3 bis 4 %): Die Vorhersage der naechsten Schicht verlor frueher, weil die Rechenthreads selbst lasen. Jetzt lesen zwei eigene Threads, und die Auswahl aus den Router-Werten macht der Host.
+- **Eingaben auf der GPU** (`GGML_OP_OFFLOAD_MIN_BATCH=64`, `LLAMA_EXPERT_PAGES_STREAM_MIB=256`): Die heissen Experten verleihen ihren Speicher als drei Ladeplaetze, eine Lesestrecke fuellt sie. Experten im Cache kommen von dort, die anderen mit `O_DIRECT` am Cache vorbei. So steht er danach noch fuer die Antwort bereit. Ab 1024 Tokens liest sie alle Experten im Voraus, darunter nur die benutzten (bei 256 Tokens sind das 54 %).
+- **`GGML_SCHED_PREFETCH_BIND=1`**: Der Rechenpuffer enthielt eine zweite, unbenutzte Kopie eines Experten-Tensors (420 MiB). Ohne sie passen Bloecke von 3072 Tokens und lange Kontexte. Vorher ging der Speicher nach 10k Tokens aus.
+- **Rueckgabe des verliehenen Speichers** in 0,4 statt 18 s: Die Experten kommen parallel und am Cache vorbei zurueck, nicht mehr ueber einzelne Seitenfehler.
+- **Schalter aus frueheren Runden**, die hier erst jetzt wirken: Pipeline je Experte (+4,5 %), mitlaufende heisse Experten und verliehener KV-Speicher (S 16 -> 22 bis 27), GPU-Fusionen von Ling tiny (24,9 -> 22,0 ms je Token), `LLAMA_EXPERT_COLD_FIRST` mit `GGML_SCHED_DEFER_HOST_INPUTS` (+2,7 %).
+
+Ein Token braucht jetzt rund 52 ms: etwa 21 ms GPU, 20 ms CPU, der Rest ist vor allem Warten auf die SSD. Die CPU-Experten sind am RAM-Limit (62,8 us je Experte, so schnell wie reines Lesen). Bei Eingaben sind SSD, PCIe und GPU aehnlich stark ausgelastet.
+
+Reicht der GPU-Speicher waehrend einer Eingabe nicht, halbiert der Server den Block und faengt neu an. Vorher lief der ganze Prompt in Stuecken von 8 Tokens.
+
+## Verworfen
+
+| Variante | Ergebnis |
+|---|---|
+| 12 statt 8 vorhergesagte Experten | 16,9 statt 17,6 Tokens/s, 122 statt 80 MB je Token |
+| Heisse Experten oefter tauschen (alle 8 oder 16 Tokens) | 18,2 bis 19,0 statt 18,7, im Rauschen |
+| Block mit 4096 Tokens | GPU-Speicher reicht nicht |
+| Lesepuffer 512 oder 1024 statt 256 MiB, 8 statt 4 Lesethreads | gleich schnell |
+| DSpark-Entwurf mit 3 Tokens | 13,4 statt 13,3 Tokens/s, kostet Kontext (vor dieser Runde gemessen) |
+| Sampling auf der GPU | +0,4 %, im Rauschen |
+| Schnellerer Q3_K-Kernel | kein Spielraum, der RAM begrenzt |
+
+## Geprueft
+
+- Eingabe mit 472 Tokens auf drei Wegen (Kopie durch den Scheduler, alle Experten gelesen, nur die benutzten): gleicher Text. `LLAMA_EXPERT_LEND_VERIFY=1` findet nach jeder Rueckgabe keine Abweichung.
+- 30k Tokens Eingabe mit einem versteckten Kennwort: gefunden. Mehrere Runden mit Tool-Aufruf, Tool-Ergebnis, Chatwechsel und Prompt-Cache in Ordnung.
+- 6 GB Fremdbelegung waehrend einer Antwort: 14 Tokens/s, kein Auslagern, danach wieder 20.
+- Qwen4, Inkling 2 Mini und Bienenelfe 1.1: gleiche Texte und gleiches Tempo wie in ihren Live-Builds.
+- `test-sched-weight-reader` (neu): die drei Wege bitgleich, nicht benutzte Experten sind dabei mit NaN gefuellt.
+- Unit-Tests: 63 von 69 bestehen. Die sechs anderen scheitern auch ohne diese Aenderungen (fehlende Modell- und Vokabulardateien, `jinja2`, `test-quantize-fns`). `test-backend-ops`, `test-llama-archs` und `test-quantize-perf` nicht gelaufen.
+- Nicht gemessen: die reinen Q4_K_M-Dateien und der DSpark-Entwurf mit den neuen Schaltern.
+
 # Inkling 2 Mini: ganze Schichten im freien KV-Speicher, umgepackte IQ-Gewichte vom 2026-12-22
 
 Ryzen 7 4800H, GTX 1660 Ti, Profil Balanced ohne CPU-Turbo, 56k Kontext, greedy, je Lauf ein eigener Server. "Live" ist `workers/llama-vk` (fork `ead782c63`) mit dem bisherigen Rezept, "Neu" dieser Stand mit den Schaltern unten.

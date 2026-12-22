@@ -871,6 +871,7 @@ struct ggml_backend_sched {
     ggml_backend_sched_prefetch_get_t prefetch_get;
     ggml_backend_sched_prefetch_put_t prefetch_put;
     void * prefetch_provider_user;
+    struct ggml_backend_sched_weight_reader weight_reader; // see set_weight_reader
     bool prefetch_borrow_only; // see set_prefetch_borrow_only
     ggml_backend_event_t prefetch_ready[GGML_SCHED_MAX_PREFETCH_SLOTS];
     ggml_backend_event_t prefetch_free[GGML_SCHED_MAX_PREFETCH_SLOTS];
@@ -1852,8 +1853,10 @@ static void ggml_backend_sched_prefetch_bind_copies(ggml_backend_sched_t sched) 
         ggml_backend_sched_prefetch_release(sched);
         return;
     }
-    if (sched->prefetch_borrow_only) {
-        // the copies keep their gallocr memory, so the compute buffer does not depend on the provider
+    // GGML_SCHED_PREFETCH_BIND=1 (default 0): the copies use a borrowed slot 0 when there is one, so the compute buffer
+    // does not hold a second one. Without it they keep their gallocr memory.
+    static const bool bind_borrowed = getenv("GGML_SCHED_PREFETCH_BIND") != NULL && atoi(getenv("GGML_SCHED_PREFETCH_BIND")) != 0;
+    if (sched->prefetch_borrow_only && (!bind_borrowed || sched->prefetch_get == NULL)) {
         return;
     }
 
@@ -1931,6 +1934,99 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
+
+    // the caller reads the expert weights of this graph ahead of their uploads
+    struct weight_reader_guard {
+        const struct ggml_backend_sched_weight_reader * reader = nullptr;
+        std::vector<const ggml_tensor *> weights;
+        int  next = 0;
+        bool used = false; // GGML_SCHED_READ_USED
+        ~weight_reader_guard() {
+            if (reader) {
+                reader->end(reader->user);
+            }
+        }
+    } weight_reader;
+    if (sched->weight_reader.begin && sched->prefetch_experts && !sched->callback_eval) {
+        ggml_backend_dev_t dev = nullptr;
+        int64_t n_tokens = 0;
+        for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+            const struct ggml_backend_sched_split * split = &splits[split_id];
+            const ggml_tensor * node = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+            for (int input_id = 0; node && input_id < split->n_inputs; input_id++) {
+                ggml_tensor * input = split->inputs[input_id];
+                if (ggml_backend_sched_prefetch_eligible(input, node) &&
+                        node->src[0] == tensor_copy(input, split->backend_id, sched->cur_copy)) {
+                    weight_reader.weights.push_back(input);
+                    dev = ggml_backend_get_device(sched->backends[split->backend_id]);
+                    n_tokens = std::max(n_tokens, node->src[2]->ne[1]);
+                }
+            }
+        }
+        const enum ggml_backend_sched_read mode = weight_reader.weights.empty() ? GGML_SCHED_READ_NONE :
+            sched->weight_reader.begin(sched->weight_reader.user, dev,
+                    weight_reader.weights.data(), (int) weight_reader.weights.size(), n_tokens);
+        if (mode != GGML_SCHED_READ_NONE) {
+            weight_reader.reader = &sched->weight_reader;
+            weight_reader.used   = mode == GGML_SCHED_READ_USED;
+        }
+    }
+    // the experts that the first node of the split selects: ids (packed) and used_ids
+    auto fetch_used_ids = [&](const struct ggml_backend_sched_split * split, int split_backend_id, int input_id, int64_t n_expert) {
+        ggml_tensor * ids_tensor = split->graph.nodes[0]->src[2];
+        ggml_backend_t ids_backend = sched->backends[split_backend_id];
+
+        // if the ids tensor is also an input of the split, it may not have been copied yet to the split backend
+        // in that case, we use the original ids tensor
+        for (int i = input_id + 1; i < split->n_inputs; i++) {
+            if (ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy)) {
+                ids_tensor = split->inputs[i];
+                ids_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[i]);
+                break;
+            }
+        }
+        if (ids_tensor == prev_ids_tensor) {
+            return;
+        }
+        ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
+        ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
+        synchronize_backend(ids_backend);
+
+        // find the used experts
+        used_ids.clear();
+        used_ids.resize(ggml_bitset_size(n_expert));
+        int64_t n_ids = 0;
+        for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
+            for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
+                int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                GGML_ASSERT(id >= 0 && id < n_expert);
+                ggml_bitset_set(used_ids.data(), id);
+                ids[n_ids++] = id;
+            }
+        }
+        ids.resize(n_ids);
+
+        prev_ids_tensor = ids_tensor;
+    };
+    auto upload_weight = [&](const struct ggml_backend_sched_split * split, int input_id, ggml_backend_t backend, ggml_tensor * dst) {
+        const ggml_tensor * input = split->inputs[input_id];
+        if (!weight_reader.reader) {
+            return false;
+        }
+        int i = weight_reader.next;
+        while (i < (int) weight_reader.weights.size() && weight_reader.weights[i] != input) {
+            i++;
+        }
+        if (i == (int) weight_reader.weights.size()) {
+            return false;
+        }
+        weight_reader.next = i + 1;
+        if (weight_reader.used) {
+            fetch_used_ids(split, split->backend_id, input_id, input->ne[2]);
+        }
+        return weight_reader.reader->upload(weight_reader.reader->user, backend, i, dst,
+                weight_reader.used ? ids.data() : nullptr, weight_reader.used ? (int64_t) ids.size() : 0);
+    };
 
     // GGML_SCHED_ASYNC_USER_INPUTS=<bytes>: user inputs up to this size are handed to the split backend, which takes
     // the data over and copies all of them at once on its compute stream in front of the split, instead of one
@@ -2191,7 +2287,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             input_cpy->buffer = sched->prefetch_slots[slot];
                             input_cpy->data   = sched->prefetch_base[slot];
                             sched->prefetch_written[slot] = true;
-                            ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                            if (!upload_weight(split, input_id, sched->prefetch_backend, input_cpy)) {
+                                ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                            }
                             ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
                             ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
                             split_prefetch_slot = slot;
@@ -2227,38 +2325,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                     synchronize_backend(input_backend);
 
-                    // get the ids
-                    ggml_tensor * ids_tensor = node->src[2];
-                    ggml_backend_t ids_backend = split_backend;
-
-                    // if the ids tensor is also an input of the split, it may not have been copied yet to the split backend
-                    // in that case, we use the original ids tensor
-                    for (int i = input_id + 1; i < split->n_inputs; i++) {
-                        if (ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy)) {
-                            ids_tensor = split->inputs[i];
-                            ids_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[i]);
-                            break;
-                        }
-                    }
-
-                    if (ids_tensor != prev_ids_tensor) {
-                        ids.resize(ggml_nbytes(ids_tensor) / sizeof(int32_t));
-                        ggml_backend_tensor_get_async(ids_backend, ids_tensor, ids.data(), 0, ggml_nbytes(ids_tensor));
-                        synchronize_backend(ids_backend);
-
-                        // find the used experts
-                        used_ids.clear();
-                        used_ids.resize(ggml_bitset_size(n_expert));
-                        for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; i1++) {
-                            for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; i0++) {
-                                int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
-                                GGML_ASSERT(id >= 0 && id < n_expert);
-                                ggml_bitset_set(used_ids.data(), id);
-                            }
-                        }
-
-                        prev_ids_tensor = ids_tensor;
-                    }
+                    fetch_used_ids(split, split_backend_id, input_id, n_expert);
 
                     // group consecutive experts and copy them together
                     auto copy_experts = [&](int32_t first_id, int32_t last_id) {
@@ -2888,6 +2955,12 @@ void ggml_backend_sched_set_prefetch_provider(ggml_backend_sched_t sched,
 void ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, bool borrow_only) {
     GGML_ASSERT(sched);
     sched->prefetch_borrow_only = borrow_only;
+}
+
+void ggml_backend_sched_set_weight_reader(ggml_backend_sched_t sched,
+        const struct ggml_backend_sched_weight_reader * reader) {
+    GGML_ASSERT(sched);
+    sched->weight_reader = reader ? *reader : ggml_backend_sched_weight_reader{};
 }
 
 void ggml_backend_sched_set_compute_provider(ggml_backend_sched_t sched,

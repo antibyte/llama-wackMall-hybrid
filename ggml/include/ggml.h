@@ -1575,6 +1575,16 @@ extern "C" {
     // about 3.1 GB/s instead of 1.9 GB/s for the same access pattern.
     typedef bool (*ggml_moe_file_resolver_fn)(const void * addr, int * fd, uint64_t * offset);
     GGML_API void ggml_set_moe_file_resolver(ggml_moe_file_resolver_fn fn);
+    GGML_API ggml_moe_file_resolver_fn ggml_get_moe_file_resolver(void);
+
+    // expert tiering: called once per CPU expert node with the rows per expert (0: not used).
+    // weight is the data of the first weight, whole: the node computes gate, up and down.
+    // Runs on the CPU compute thread.
+    typedef void (*ggml_moe_use_hook_fn)(const void * weight, const int64_t * counts, int n_expert, int64_t n_tokens, bool whole);
+    GGML_API void ggml_set_moe_use_hook(ggml_moe_use_hook_fn fn);
+
+    // expert tiering: the slab of an expert left the page cache, check it again before the next use
+    GGML_API void ggml_moe_slab_evicted(const void * slab);
 
     // expert tiering: actual-routing trace for offline predicted-vs-actual joins;
     // writes seq,layer,id0..idN per token to f (opened by caller). n_layers

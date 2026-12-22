@@ -1,4 +1,5 @@
 #include "llama-expert-tier.h"
+#include "llama-expert-pages.h"
 
 #include "llama-expert-adaptation.h"
 #include "llama-expert-bw-profile.h"
@@ -2005,11 +2006,14 @@ struct restore_writer {
     int  b      = 0;
     size_t used = 0;
     std::vector<piece> pieces;
+    std::vector<llama_expert_pages::copy_job> copies; // page cache management: read by several threads in flush()
 
     void flush() {
         if (used == 0) {
             return;
         }
+        llama_expert_pages::copy(copies);
+        copies.clear();
         for (const piece & p : pieces) {
             ggml_backend_tensor_set_async(g_rs.backend, p.t, g_rs.ptr[b] + p.at, p.off, p.size);
         }
@@ -2033,7 +2037,11 @@ struct restore_writer {
                 flush();
             }
             const size_t n = std::min(size, g_rs.cap - used);
-            memcpy(g_rs.ptr[b] + used, src, n);
+            if (llama_expert_pages::active()) {
+                copies.push_back({g_rs.ptr[b] + used, src, n});
+            } else {
+                memcpy(g_rs.ptr[b] + used, src, n);
+            }
             pieces.push_back({t, off, n, used});
             used += n;
             off  += n;
@@ -3355,6 +3363,7 @@ void attach_prefetch_provider(ggml_backend_sched_t sched) {
     if (!sched) {
         return;
     }
+    llama_expert_pages::attach_reader(sched);
     if (lend_partial_requested()) {
         // the regions appear once the tier is fitted, after the compute buffers are reserved
         ggml_backend_sched_set_prefetch_provider(sched, lend_get, lend_put, sched);
@@ -4587,6 +4596,29 @@ void init(const llama_model & model) {
         }
     }
 #endif
+    if (llama_expert_pages::requested()) {
+        std::vector<llama_expert_pages::layer> pages;
+        for (const auto & L : g_layers) {
+            if (L.ws.empty()) {
+                continue;
+            }
+            llama_expert_pages::layer p;
+            for (const auto & ws : L.ws) {
+                p.weights.push_back(ws.first);
+            }
+            p.heat = L.score;
+            for (const int32_t slot : L.lut_host) {
+                p.on_device.push_back(slot != L.sentinel);
+            }
+            const ggml_tensor * bias = model.layers[L.il].ffn_exp_probs_b;
+            if (bias && bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == L.n_expert) {
+                p.bias.resize(L.n_expert);
+                ggml_backend_tensor_get(bias, p.bias.data(), 0, ggml_nbytes(bias));
+            }
+            pages.push_back(std::move(p));
+        }
+        llama_expert_pages::init(model, std::move(pages));
+    }
     if (usage_enabled) {
         TIER_LOG("%s: expert usage export mode: %s\n", __func__,
                 g_usage_mode == expert_usage_mode::session ? "session" : "cumulative");
@@ -5113,6 +5145,23 @@ static void page_prefetch_op(ggml_tensor * dst, int ith, int nth, void * userdat
 #endif
 }
 
+// src: router logits of the prediction, gate, cold mask. The I/O threads of the expert page cache do the reads.
+static void page_prefetch_logits_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    GGML_UNUSED(userdata);
+    if (ith == 0) {
+        const ggml_tensor * logits = dst->src[0];
+        for (int64_t t = 0; t < logits->ne[1]; t++) {
+            llama_expert_pages::prefetch(dst->src[1]->data, (const float *) ((const char *) logits->data + t*logits->nb[1]),
+                    (const int32_t *) dst->src[2]->data, g_page_prefetch_top_m);
+        }
+    }
+}
+
+bool page_prefetch_wants_logits() {
+    return llama_expert_pages::active();
+}
+
 static int64_t page_prefetch_max_tokens() {
     return g_page_prefetch_max_tokens < 0 ? (int64_t) g_tmax : std::min<int64_t>(g_page_prefetch_max_tokens, g_tmax);
 }
@@ -5131,6 +5180,12 @@ ggml_tensor * build_page_prefetch(ggml_context * ctx,
     if (ig == g_stores.end() || g_stores.find(tier_canon(up_w)) == g_stores.end() ||
             g_stores.find(tier_canon(down_w)) == g_stores.end()) {
         return nullptr;
+    }
+    if (predicted_ids->type == GGML_TYPE_F32) {
+        ggml_tensor * args[] = { predicted_ids, gate_w, ig->second.mask };
+        ggml_tensor * op = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, page_prefetch_logits_op, 1, nullptr);
+        ggml_set_name(op, "expert_page_prefetch");
+        return op;
     }
     ggml_tensor * args[] = { predicted_ids, gate_w, up_w, down_w, ig->second.mask };
     ggml_tensor * op = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 5, page_prefetch_op, GGML_N_TASKS_MAX, nullptr);

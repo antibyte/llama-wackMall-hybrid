@@ -1800,7 +1800,12 @@ int32_t common_cmoe_first_prefill_at(int32_t decode_ubatch, int32_t prefill_ubat
     if (prefill_ubatch <= 0) {
         return decode_ubatch;
     }
-    const int64_t n = (int64_t) decode_ubatch * 4;
+    // LLAMA_CMOE_PREFILL_MIN_TOKENS: other threshold, e.g. lower when a wide batch reads only the experts it uses
+    static const int32_t min_tokens = [] {
+        const char * env = std::getenv("LLAMA_CMOE_PREFILL_MIN_TOKENS");
+        return env ? std::max(0, std::atoi(env)) : 0;
+    }();
+    const int64_t n = min_tokens > 0 ? min_tokens : (int64_t) decode_ubatch * 4;
     if (n >= prefill_ubatch) {
         return prefill_ubatch;
     }

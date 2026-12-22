@@ -374,8 +374,29 @@ extern "C" {
             ggml_backend_sched_prefetch_get_t get, ggml_backend_sched_prefetch_put_t put, void * user);
 
     // Prefetch slots only from the provider: no own slot buffers, and a split without a region copies its experts
-    // the usual way instead of disabling prefetch. The copies keep their compute-buffer memory (no slot 0 binding).
+    // the usual way instead of disabling prefetch. The copies keep their compute-buffer memory unless GGML_SCHED_PREFETCH_BIND=1.
     GGML_API void                 ggml_backend_sched_set_prefetch_borrow_only(ggml_backend_sched_t sched, bool borrow_only);
+
+    // Content of the host weights for the prefetch slots from the caller, e.g. when they are not in RAM.
+    // begin:  the weights of a graph in the order of their uploads to dev and its largest batch, before the first split
+    // upload: queues the copy of weights[index] to dst on the backend (false: the scheduler copies the weight itself),
+    //         ids: the selected experts of the batch with GGML_SCHED_READ_USED, else NULL
+    // end:    no more uploads for this graph, the queued copies may still run
+    enum ggml_backend_sched_read {
+        GGML_SCHED_READ_NONE = 0, // the scheduler copies the weights
+        GGML_SCHED_READ_ALL  = 1, // whole weights, the uploads do not wait for the selection
+        GGML_SCHED_READ_USED = 2, // only the selected experts: each layer waits for its selection
+    };
+    struct ggml_backend_sched_weight_reader {
+        enum ggml_backend_sched_read (*begin)(void * user, ggml_backend_dev_t dev,
+                const struct ggml_tensor * const * weights, int n_weights, int64_t n_tokens);
+        bool (*upload)(void * user, ggml_backend_t backend, int index, struct ggml_tensor * dst,
+                const int32_t * ids, int64_t n_ids);
+        void (*end)   (void * user);
+        void * user;
+    };
+    GGML_API void                 ggml_backend_sched_set_weight_reader(ggml_backend_sched_t sched,
+            const struct ggml_backend_sched_weight_reader * reader);
 
     // Compute memory from the caller (ggml_gallocr_set_borrow), e.g. weights that no op of a wide graph reads.
     GGML_API void                 ggml_backend_sched_set_compute_provider(ggml_backend_sched_t sched,

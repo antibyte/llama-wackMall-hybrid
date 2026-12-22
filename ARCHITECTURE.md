@@ -95,6 +95,35 @@ all with the previous behaviour as default:
   with at least N tokens. The prefill (2048 tokens per ubatch) keeps the
   phase, the decode (one or two tokens per node) does without it.
 
+GGML_CPU_EXPERT_READ_SPREAD=1 (default 0) replaces the phase for batches of up
+to 8 tokens. The threads share the residency checks of all used experts, then
+take the missing 128 KiB windows from one list, so the reads of one expert no
+longer wait for each other. With the expert pipeline the node computes the
+resident experts first and the missing ones last. Only the order changes, the
+result is bit-identical. GGML_CPU_EXPERT_RECHECK_MS (default 100) is the time
+for which a checked slab counts as resident.
+
+e) EXPERT PAGE CACHE (opt-in, LLAMA_EXPERT_PAGES=1, src/llama-expert-pages.h),
+for models larger than RAM. The kernel reclaims single 4 KiB pages, which
+leaves thousands of experts half resident. A helper thread evicts whole
+experts instead, before the kernel has to reclaim: uses per token, decayed by
+LLAMA_EXPERT_PAGES_DECAY, plus LLAMA_EXPERT_PAGES_PRIOR times the heat file.
+The limit follows /proc/meminfo, so the memory stays available to other
+processes. Pages of weights that the GPU holds leave the cache at startup,
+LLAMA_EXPERT_PAGES_WARM_GIB reads the hottest experts. It needs
+LLAMA_EXPERT_FADVISE=1. Built on it:
+
+- LLAMA_EXPERT_PAGE_PREFETCH=N: two I/O threads read the N likeliest experts
+  of the next layer. The graph stops at the router logits of the prediction,
+  the host applies bias, expert groups and top-k and skips cached experts.
+- LLAMA_EXPERT_PAGES_STREAM_MIB=N: prompt batches with their experts on the
+  GPU. The scheduler asks a reader (ggml_backend_sched_set_weight_reader) for
+  the content of its upload slots. Batches from
+  LLAMA_EXPERT_PAGES_STREAM_ALL_TOKENS tokens (default 1024) read all experts
+  ahead of the uploads, smaller ones wait for the selection of each layer and
+  read only those experts. Cached experts come from the page cache, the others
+  from the disk with O_DIRECT, so a long prompt does not displace the cache.
+
 ## 4. Hardware-aware auto-fit
 
 Three-stage init at context creation:

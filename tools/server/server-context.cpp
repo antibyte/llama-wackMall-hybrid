@@ -4984,6 +4984,7 @@ private:
 
                 if (ret < -1) {
                     if (cmoe_phase_prefill && !cmoe_prefill_oom) {
+                        const int32_t half = cmoe_active_ubatch / 2;
                         set_cmoe_batch_phase(false);
                         // Hybrid caches accept a wide ubatch before the graph runs.
                         // seq_rm cannot undo that, so the same positions are invalid.
@@ -5006,8 +5007,14 @@ private:
                             SRV_ERR("prefill compute OOM (ret = %d); falling back to decode ubatch\n", ret);
                             return false;
                         }
-                        cmoe_prefill_oom = true;
-                        SRV_WRN("prefill OOM (ret = %d) left sequence positions in place; restarting the prompt at decode ubatch\n", ret);
+                        if (cmoe_prefill_stepdown && half > cmoe_decode_ubatch) {
+                            // the reserve fit, but not the memory that the ops need on top of it
+                            cmoe_prefill_cap = half;
+                            SRV_WRN("prefill OOM (ret = %d) left sequence positions in place; restarting the prompt at ubatch %d\n", ret, half);
+                        } else {
+                            cmoe_prefill_oom = true;
+                            SRV_WRN("prefill OOM (ret = %d) left sequence positions in place; restarting the prompt at decode ubatch\n", ret);
+                        }
                         for (auto & slot : slots) {
                             if (slot.is_processing()) {
                                 slot.prompt_clear();
