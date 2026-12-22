@@ -5,6 +5,7 @@
 #include "llama-kv-layer-policy.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-expert-tier.h"
 
 #include "kvflash_pager.h"
 #include "kvflash-stream.h"
@@ -339,7 +340,11 @@ llama_kv_cache::llama_kv_cache(
                 t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
             }
         } else {
-            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            // cells of one stream lie next to each other: the free end may hold hot experts (LLAMA_EXPERT_LEND_KV)
+            buf = n_stream == 1 && !v_trans && !other ? llama_expert_tier::kv_alloc(this, ctx.get(), buft, kv_size) : nullptr;
+            if (!buf) {
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            }
         }
         if (!buf) {
             throw std::runtime_error("failed to allocate buffer for kv cache");
@@ -434,6 +439,10 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    llama_expert_tier::kv_free(this);
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -449,7 +458,9 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            if (!llama_expert_tier::kv_clear(this, buf.get())) {
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
         }
     }
 }
@@ -1110,6 +1121,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     bool updated = false;
 
     auto * sched = lctx->get_sched();
+
+    if (do_shift || !sc_info.empty()) {
+        llama_expert_tier::kv_use(this, get_size()); // these graphs touch every cell
+    }
 
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
@@ -1840,6 +1855,7 @@ bool llama_kv_cache::init_kvflash(uint32_t pool_tokens, uint32_t max_context_tok
     };
 
     kvflash = std::move(pager);
+    llama_expert_tier::kv_free(this); // the pager moves cells on its own
 
     // Zero the whole pool so free slots contribute ~0 if ever attended.
     clear(/*data=*/true);
@@ -3879,6 +3895,7 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
         bool res = true;
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id);
 
+        llama_expert_tier::kv_use(this, v_cells[strm].used_max_p1());
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
         } catch (...) {
@@ -4499,6 +4516,7 @@ bool llama_kv_cache_context::apply() {
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv = kv->get_n_kv(sinfos[i_cur]);
+    llama_expert_tier::kv_use(kv, n_kv);
 
     return true;
 }

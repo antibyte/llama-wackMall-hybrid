@@ -1,3 +1,66 @@
+# Qwen4, Experten im freien KV-Speicher vom 2026-12-21
+
+Rechner, Modell und Rezept wie in der Runde vom 2026-12-18 (Profil Balanced, ohne CPU-Turbo, 64k Kontext, je Lauf ein eigener Server). Gemessen wurde ueber den Chat-Endpunkt mit Tool-Definitionen, weil 83 von 92 protokollierten Qwen4-Anfragen eine Tool-Grammatik mitbringen. "Live" ist `build-main-sm75` mit dem Rezept, "Neu" dieser Stand mit allen Schaltern unten. Eingespielt am 2026-12-22, `tokens_per_second` im Rezept 36 -> 45.
+
+| Fall, Ausgabe in Tokens/s | Live | Neu | Aenderung |
+|---|---:|---:|---:|
+| 3 kurze Prompts x 500, Temperatur 1,0 | 35,92 / 36,48 / 34,80 | 44,51 / 45,73 | +26 % |
+| 2 Prompts x 1000, Temperatur 1,0 | 36,19 | 47,69 | +32 % |
+| 5 lange Prompts (1,9k bis 4,4k Tokens) x 384, greedy | 38,53 | 44,13 | +15 % |
+| 31,8k Tokens Eingabe, 384 Ausgabe, greedy | 35,03 | 40,27 | +15 % |
+| 3 Code-Edits x 700, ohne Denken, greedy | 49,43 | 75,60 | +53 % |
+
+Eingabe: 377 gegen 380 Tokens/s bei den fuenf langen Prompts, 358 gegen 357 bei 31,8k. Die Texte beider Staende unterscheiden sich, weil andere Experten auf der GPU liegen (CPU und GPU runden verschieden) und der Entwurf anders gezogen wird. Gleiche Laeufe desselben Stands liefern gleiche Texte, ihre Geschwindigkeit streut um bis zu 5 %. Der erste Lauf nach einem Build ist langsamer und zaehlt nicht. Ausser der ersten Zeile stammen alle Werte aus je einem Lauf.
+
+## Hot-Experten im freien Teil des KV-Speichers
+
+Der KV-Speicher fuer 64k Kontext belegt 1600 MiB, meist sind davon nur 8k bis 16k Zellen in Gebrauch. Mit `LLAMA_EXPERT_LEND_KV=1` besteht er aus Bloecken von 2 MiB, die zusaetzlich im Adressbereich der Experten-Speicher liegen (CUDA-VMM, ein Block mit zwei Adressen). Die Zuordnung ist fest, erfasste CUDA-Graphen bleiben gueltig. Bei kurzem Kontext haelt jede Schicht 32 bis 34 statt 16 Experten auf der GPU. Waechst der Kontext, gibt der Experten-Cache die Bloecke zurueck und nullt sie, die betroffenen Experten rechnet wieder die CPU. Spaeter frei werdende Bloecke fuellt die laufende Umplanung (`_FILL`, 4 je Schicht). Nie verliehen werden die ersten `_MIN_CELLS` (4096) Zellen und `_MARGIN` (1024) Zellen Vorlauf.
+
+Gewinn auf einem Prompt: 42,2 -> 36,5 ms je Schritt.
+
+Die erste Fassung hatte hier einen schweren Fehler: Die Umplanung hob die Grenze auf "benutzte Zellen + 1024" an, ohne die Bloecke darunter zurueckzuholen. Wuchs der Kontext danach um weniger als 1024 Zellen, schrieben KV-Cache und Experten in denselben Speicher. Folge waren NaN-Logits ("!!!!" oder HTTP 500) beim zweiten von zwei aehnlich langen Prompts. Gefunden hat ihn erst eine Kette aus Prompt, 80 Ausgabe-Tokens und einem etwas laengeren zweiten Prompt, alle Tempomessungen liefen unauffaellig durch. Jetzt darf die Umplanung die Grenze nur senken, `kv_use` bricht ab, wenn der Experten-Cache noch benutzte Zellen haelt, und `LLAMA_EXPERT_LEND_VERIFY=1` vergleicht bei jeder Umplanung alle Experten-Speicher mit dem Original statt nur die zurueckgegebenen Bereiche.
+
+## Umplanung neben dem Decode
+
+Ein Replay aufgezeichneter Routing-Folgen zeigte: Eine feste Schwelle tauscht bei langen Antworten zu wenig. `LLAMA_EXPERT_DECODE_REPLAN_PAYBACK=2.5` verlangt einen Vorsprung von 2,5 / bisherige Tokens, `_KEEP=0.9` gewichtet aeltere Zugriffe schwaecher. Die Trefferquote stieg bei 1000 Tokens von 49,7 auf 66,8 % und von 42,2 auf 56,5 %.
+
+Die zusaetzlichen Tausche kosteten blockierend etwa 0,9 ms je Schritt und zehrten den Gewinn auf (deshalb schienen kleinere Schwellen am 2026-12-18 nutzlos). `LLAMA_EXPERT_DECODE_REPLAN_ASYNC=2` markiert die verdraengten Experten sofort als kalt, kopiert die neuen in einem eigenen Thread und nutzt sie ab dem zweiten Graphen danach. Die feste Zahl haelt die Ausgabe reproduzierbar. Ergebnis bei 1000 Tokens: 42,3 -> 37,9 ms je Schritt. Bei 300 Tokens mit wechselndem Thema gibt es keinen Unterschied.
+
+## Kopier-Entwuerfe auf der GPU
+
+`LLAMA_EXPERT_TMAX=33` laesst auch die Pruefung langer ngram-Entwuerfe die GPU-Experten nutzen, der Entwurf darf 32 statt 16 Tokens lang sein. Mit 8 Experten je Schicht war das frueher langsamer. Damit der MTP-Nachlauf zwischen zwei Eingabebloecken nicht jedes Mal die verliehenen Speicher zurueckholt (Eingabe -8 %), bleibt der Verleih mit `LLAMA_EXPERT_LEND_MTP_KEEP=1` bestehen, solange ein MTP-Graph keinen Experten-Speicher liest. Das Zurueckschreiben faellt dadurch in den ersten Ausgabeschritt: Ein Tool-Aufruf mit 28 Tokens zeigt 35,7 statt 41,5 Tokens/s, die Zeit fehlt dafuer bei der Eingabe.
+
+## Sampling und Scheduler
+
+- `LLAMA_BACKEND_SAMPLING_GRAMMAR=1`: Das GPU-Sampling bleibt bei einer Grammatik aktiv, der Host prueft nur das gezogene Token und zieht nach einer Ablehnung aus den vollen Logits neu. 46,3 -> 43,5 ms je Schritt, gleiche Ausgaben. Die erste Fassung stuerzte bei einer Ablehnung ab, weil die Sampler-Kette ihre GPU-Glieder auf dem Host ueberspringt.
+- `LLAMA_SPEC_COUPLED=1`: Entwuerfe werden aus der MTP-Verteilung gezogen und nach der Regel des spekulativen Samplings angenommen. Ein Test mit 60 Verteilungen und je 1,2 Millionen Ziehungen (vier Startwerte) fand keine Abweichung von der Zielverteilung.
+- `GGML_SCHED_VIEW_UID`, `GGML_SCHED_QUEUE_AHEAD`, `GGML_SCHED_ASYNC_USER_INPUTS=16384`, `LLAMA_BATCH_SEQ_CPL_FAST`, `LLAMA_REASONING_EOG_MASK_FAST`: zusammen 42,2 -> 39,9 ms je Schritt, gleiche Ausgaben.
+- `GGML_CUDA_HC_FUSION`, `GGML_CUDA_NORM_Q8_1_ROWS=8`, `GGML_CUDA_MOE_COMBINE_ADD`: kleine Kernel um die Hyper-Connections und die Expertensumme zusammengefasst, 36,4 -> 35,9 ms je Schritt, gleiche Ausgaben. `test-backend-ops` hat dafuer zwei neue Testgruppen.
+
+Zwei aeltere Fehler sind ohne Schalter behoben: Der Speicher des MTP-Eingangs `h_nextn` konnte wiederverwendet werden, wenn der Ausgang nur eine Ansicht eines anderen Tensors ist. Und ein auf der GPU gezogenes Ende-Token in einem offenen Denkblock fuehrte auf dem Host zu einem Zugriff vor den Anfang der Kandidatenliste (derselbe Pfad wie bei der abgelehnten Grammatik).
+
+## Verworfen
+
+| Variante | Ergebnis |
+|---|---|
+| Zwei MTP-Entwuerfe je Schritt | 38,3 statt 43,2 Tokens/s, mit Mindestwahrscheinlichkeit 0,6 39,3 |
+| Plaetze nach Nutzen auf die Schichten verteilt | Trefferquote 40,9 statt 40,6 % (berechnet) |
+| `GGML_CUDA_MMVQ_EPI_CONV`, `GGML_CUDA_CPY_2D_MIN_ROW_BYTES=64` | 40,4 statt 39,9 ms je Schritt |
+| Kopier-Entwuerfe mit 48 Tokens | 66,9 statt 65,2 Tokens/s, Annahme sinkt |
+
+Je Schritt rechnet die GPU jetzt etwa 24 ms und wartet 12 ms auf die CPU. Die grossen Matrixkerne laufen mit 224 bis 265 GB/s am Speicherlimit. Offen sind die Hyper-Connection-Kerne mit rund 170 GB/s (hoechstens 0,6 ms je Schritt).
+
+## Geprueft
+
+- Speicherkontrolle mit `LLAMA_EXPERT_LEND_VERIFY=1` in zwei Ketten mit 21 Anfragen (Wachsen, Abbruch, neuer Chat, Rueckkehr aus dem Prompt-Cache, Tool, Edits bei 4,5k bis 9k Kontext): 191 Pruefungen, 0 Abweichungen. Kennwort in allen Faellen richtig, auch in der Kette mit 32k.
+- Tool-Testreihe (18 mehrstufige Aufgaben): 18 von 18 mit beiden Staenden.
+- Strikte JSON-Schemas bei Temperatur 0 bis 1,8: alle Antworten gueltig.
+- Verteilung des Samplers im laufenden Server (2600 gezogene Tokens): z-Werte zwischen -0,7 und 1,4, kein Token ausserhalb der Kandidaten.
+- Die zehn anderen Rezepte auf diesem Build liefern bitgleiche Texte wie der Live-Build.
+- Sieben von 62 CPU-Tests scheitern, alle auch im Live-Build. `TOP_K_MASK` in `test-backend-ops` pruefte uninitialisierte Waechter-Tensoren und scheiterte je nach Speicherinhalt, der Testfall fuellt sie jetzt.
+
+VRAM-Spitze im Haertetest: 5670 von 5748 MiB (Live in der einfacheren Kette: 5618).
+
 # Qwen4, GPU-Speicher fuer 16 Experten je Schicht vom 2026-12-18
 
 Auf dem Ryzen 7 4800H und der GTX 1660 Ti (5748 MiB nutzbar) lief Qwen4-35B-A3B UD-Q4_K_M mit dem agollm-Rezept bei 64k Kontext im Profil Balanced ohne CPU-Turbo. Jeder Lauf startete einen eigenen Server, waermte mit einem kurzen Prompt auf und erzeugte mit Greedy-Sampling die angegebene Zahl an Tokens. "Live" ist `build-main-sm75` mit dem Rezept, "Neu" der Build dieser Runde mit `LLAMA_EXPERT_LEND_COMPUTE=1` und `LLAMA_EXPERT_VRAM_RESERVE_MIB=525`. Die Aenderungen sind nicht committet und nicht in agollm eingespielt.

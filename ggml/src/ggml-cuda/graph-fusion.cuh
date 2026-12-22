@@ -74,14 +74,14 @@ struct ggml_cuda_q8_1_slot {
     int64_t      used   = 0;
 };
 
-// one row y = rms_norm(x) * w: work the norm kernel does on top (rms_norm_row_f32)
+// y = rms_norm(x) * w: work the norm kernel does on top (rms_norm_row_f32), the add only for one row
 struct ggml_cuda_norm_row {
     // x = a + b (the residual add in front of the norm), written to sum
     const float * add_a   = nullptr;
     const float * add_b   = nullptr;
     float *       sum     = nullptr;
     int           add_idx = -1;    // node index of the add: folded only if no other fusion ran it
-    bool          q8_1    = false; // also write the q8_1 copy of y for the matvecs that read it
+    const ggml_tensor * q8_1 = nullptr; // also write the q8_1 copy of y for the matvecs that read this tensor (y or its reshape)
 };
 
 struct ggml_cuda_graph_fusion {

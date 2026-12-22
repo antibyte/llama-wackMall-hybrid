@@ -215,6 +215,24 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+    // Device memory made of separately allocated chunks, which other buffers can map a second time
+    // (proc address "ggml_backend_chunked"). Freeing a buffer keeps the chunks alive that others still map.
+    struct ggml_backend_chunk_ref {
+        ggml_backend_buffer_t buffer;
+        size_t                chunk;
+    };
+
+    struct ggml_backend_chunked_i {
+        // 0: not supported by this buffer type
+        size_t                (*chunk_size) (ggml_backend_buffer_type_t buft);
+        ggml_backend_buffer_t (*alloc)      (ggml_backend_buffer_type_t buft, size_t n_chunks);
+        // a contiguous address range over the given chunks of buffers from alloc, in this order
+        ggml_backend_buffer_t (*alias)      (ggml_backend_buffer_type_t buft, const struct ggml_backend_chunk_ref * refs, size_t n_refs);
+        void                  (*zero)       (ggml_backend_buffer_t buffer, size_t chunk, size_t n_chunks);
+        // waits for all work of the device
+        void                  (*synchronize)(ggml_backend_buffer_type_t buft);
+    };
+
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {
         const char * name;

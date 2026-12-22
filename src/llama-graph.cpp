@@ -1467,6 +1467,15 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     }
 }
 
+// The allocator reuses the memory of a view's source once no node reads it, whatever the view's own flag says:
+// an output that is a view needs the flag on both.
+static void set_output_storage(ggml_tensor * t) {
+    ggml_set_output(t);
+    if (t->view_src != nullptr) {
+        ggml_set_output(t->view_src);
+    }
+}
+
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
@@ -1478,7 +1487,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         ggml_set_output(t_embd_pooled);
     }
     if (t_h_nextn != nullptr) {
-        ggml_set_output(t_h_nextn);
+        set_output_storage(t_h_nextn);
     }
     {
         // Combined DFlash inject consumes layer inputs in-graph. Marking them OUTPUT

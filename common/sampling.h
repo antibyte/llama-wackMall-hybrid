@@ -80,10 +80,19 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 // returns at least 1 token, up to idxs.size()
 //
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+// draft_probs[i], when given and not empty, is the distribution draft[i] was drawn from: the token is then accepted with
+// min(1, p/q) and a rejected one is replaced from the residual max(0, p - q), so the output still follows p
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false, const std::vector<std::vector<llama_token_data>> * draft_probs = nullptr);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
+
+// LLAMA_SPEC_COUPLED=1 (default 0): draft tokens are drawn from the draft distribution instead of its argmax
+bool common_sampler_can_couple(const struct common_sampler * gsmpl);
+
+// draws a draft token from the draft candidates (sorted by logit) under the target's top-k/top-p/min-p/temperature,
+// q receives the distribution
+llama_token common_sampler_draw_draft(struct common_sampler * gsmpl, const llama_token_data_array & cand, std::vector<llama_token_data> & q);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

@@ -151,6 +151,10 @@ LLAMA_API void llama_detach_dflash(struct llama_context * ctx, struct llama_cont
 // Consume the result of the most recent target decode.
 LLAMA_API bool llama_take_dflash_injected(struct llama_context * ctx);
 
+// Raw logits of the i-th output of the last decode, also for rows a backend sampler handled (read from the
+// device on the first call). NULL when they are gone.
+LLAMA_API float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
+
 // Host-side breakdown of DFlash-assisted target verify (llama_decode).
 struct llama_dflash_verify_timers {
     double begin_batch_ms;

@@ -156,15 +156,20 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
-// One row y = rms_norm(x) * w of a decode token with the work around it that the plan folds in (ggml_cuda_norm_row):
+// Rows y = rms_norm(x) * w of a decode batch with the work around them that the plan folds in (ggml_cuda_norm_row):
 // x = a + b written to sum first, q8_1 copy of y. Same arithmetic as k_bin_bcast add, rms_norm_f32 and quantize_q8_1.
 // ncols and block_size are multiples of 32, so every warp holds whole q8_1 blocks and runs the loops as one.
 // The second pass starts after the block barrier: y may lie on a or b.
 template <int block_size, bool do_add, bool do_q8_1>
 static __global__ void rms_norm_row_f32(const float * x, const float * add_b, float * sum, const float * w, float * dst,
-                                        void * q8_1, const int ncols, const float eps) {
+                                        void * q8_1, const int ncols, const int nrows_w, const float eps) {
     ggml_cuda_pdl_lc();
     const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+
+    x   += (int64_t) row*ncols;
+    dst += (int64_t) row*ncols;
+    w   += (int64_t) (row % nrows_w)*ncols;
 
     float tmp = 0.0f; // partial sum for thread in warp
 
@@ -189,7 +194,7 @@ static __global__ void rms_norm_row_f32(const float * x, const float * add_b, fl
         const float yi = scale * xs[col] * w[col];
         dst[col] = yi;
         if constexpr (do_q8_1) {
-            block_q8_1 * y = (block_q8_1 *) q8_1;
+            block_q8_1 * y = (block_q8_1 *) q8_1 + (int64_t) row*(ncols / QK8_1);
             float amax = fabsf(yi);
             float qsum = yi;
 
@@ -668,28 +673,30 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ggml_cuda_graph_fusion * gfu = ctx.graph_fusion;
         // the add may have run with the node in front of it
         const bool do_add  = row->sum != nullptr && !gfu->ran_idx[row->add_idx];
-        const bool do_q8_1 = row->q8_1 && gfu->q8_1_active && ctx.curr_stream_no == 0;
+        const bool do_q8_1 = row->q8_1 != nullptr && gfu->q8_1_active && ctx.curr_stream_no == 0;
+        const int  nrows   = (int) (ne01*ne02*ne03);
         if (do_add || do_q8_1) {
             void * q8_1_d = nullptr;
             if (do_q8_1) {
-                const int64_t key[8] = { (int64_t) (uintptr_t) dst_d, mul_tensor->ne[0], mul_tensor->ne[1], mul_tensor->ne[2],
-                                         mul_tensor->ne[3], (int64_t) (mul_tensor->nb[1] / sizeof(float)),
-                                         (int64_t) (mul_tensor->nb[2] / sizeof(float)), (int64_t) (mul_tensor->nb[3] / sizeof(float)) };
-                ggml_cuda_q8_1_slot & slot = gfu->q8_1_claim(key, (const char *) dst_d, (const char *) dst_d + ne00 * sizeof(float));
+                const ggml_tensor * t = row->q8_1;
+                const int64_t key[8] = { (int64_t) (uintptr_t) dst_d, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                         (int64_t) (t->nb[1] / sizeof(float)), (int64_t) (t->nb[2] / sizeof(float)), (int64_t) (t->nb[3] / sizeof(float)) };
+                ggml_cuda_q8_1_slot & slot = gfu->q8_1_claim(key, (const char *) dst_d, (const char *) dst_d + nrows*ne00*sizeof(float));
                 slot.fresh = true;
                 q8_1_d     = slot.buf;
             }
             const float * x_d = do_add ? row->add_a : src0_d;
             const dim3 block_dims(ne00 < 1024 ? 256 : 1024, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params =
-                ggml_cuda_kernel_launch_params{dim3(1, 1, 1), block_dims, 32 * sizeof(float), stream};
+                ggml_cuda_kernel_launch_params{dim3(nrows, 1, 1), block_dims, 32 * sizeof(float), stream};
+            const int nrows_w = (int) mul_src->ne[1];
             const auto launch = [&](auto add_c, auto q8_1_c) {
                 if (ne00 < 1024) {
                     ggml_cuda_kernel_launch(rms_norm_row_f32<256, decltype(add_c)::value, decltype(q8_1_c)::value>, launch_params,
-                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, eps);
+                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, nrows_w, eps);
                 } else {
                     ggml_cuda_kernel_launch(rms_norm_row_f32<1024, decltype(add_c)::value, decltype(q8_1_c)::value>, launch_params,
-                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, eps);
+                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, nrows_w, eps);
                 }
             };
             if (do_add && do_q8_1) {

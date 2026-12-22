@@ -294,6 +294,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    std::vector<std::vector<llama_token_data>> spec_draft_probs; // see common_speculative_draft_params
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     // True tree-attention verify (single batch, ancestor mask + GDN parent_ids).
@@ -4048,6 +4049,10 @@ private:
                             spec_prompt = &slot.spec_prompt;
                         }
 
+                        // a checkpoint restore verifies the accepted tokens again and has no draft distribution for them
+                        const bool couple = common_sampler_can_couple(slot.smpl.get()) && !spec_needs_target_checkpoint(1);
+
+                        slot.spec_draft_probs.clear();
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
@@ -4055,6 +4060,8 @@ private:
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ spec_prompt,
                             /* .result   = */ &slot.spec_draft,
+                            /* .smpl     = */ couple ? slot.smpl.get() : nullptr,
+                            /* .probs    = */ couple ? &slot.spec_draft_probs : nullptr,
                         };
 
                         drafting.push_back(&slot);
@@ -5371,7 +5378,7 @@ private:
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 auto accepted = common_sampler_sample_and_accept_n(
-                        slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                        slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, false, &slot.spec_draft_probs);
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -5390,6 +5397,7 @@ private:
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_draft = std::move(accepted);
+                        slot.spec_draft_probs.clear();
 
                         const auto & ckpt = slot.spec_ckpt;
 

@@ -87,6 +87,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    float * get_raw_logits_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -334,6 +335,14 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // device logits of the last ubatch, kept for get_raw_logits_ith() when only backend samplers read them
+    struct {
+        ggml_tensor * t    = nullptr; // NULL: the rows are not on the device any more
+        int64_t       row0 = 0;       // output row of the first tensor row
+        int64_t       n    = 0;
+        bool          host = true;    // the logits buffer holds every output row
+    } raw_logits;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

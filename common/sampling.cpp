@@ -6,12 +6,15 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "../src/llama-ext.h" // llama_get_raw_logits_ith
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <random>
 #include <unordered_map>
 #include <vector>
 
@@ -130,9 +133,11 @@ struct common_sampler {
         }
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+    // raw: the full logits even if a backend sampler already filtered them
+    void set_logits(struct llama_context * ctx, int idx, bool raw = false) {
+        const float *       raw_logits     = raw ? llama_get_raw_logits_ith(ctx, idx) : nullptr;
+        const float *       sampled_probs  = raw_logits ? nullptr : llama_get_sampled_probs_ith     (ctx, idx);
+        const float *       sampled_logits = raw_logits ? nullptr : llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
 
         const llama_model * model = llama_get_model(ctx);
@@ -153,7 +158,7 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const auto * logits = raw_logits ? raw_logits : llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -169,7 +174,27 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    std::mt19937 rng_spec = {}; // draws of the coupled speculative sampling
 };
+
+static bool spec_coupled_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_SPEC_COUPLED");
+        return e && atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// LLAMA_BACKEND_SAMPLING_GRAMMAR=1 (default 0): a grammar keeps the backend sampler. The grammar checks the sampled
+// token on the host, only a rejected one is sampled again from the raw logits.
+static bool backend_sampling_grammar_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_BACKEND_SAMPLING_GRAMMAR");
+        return e && atoi(e) != 0;
+    }();
+    return enabled;
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -393,7 +418,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
+    if (grmr && params.backend_sampling && !backend_sampling_grammar_enabled()) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -408,6 +433,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         /* .cur     = */ {},
         /* .cur_p   = */ {},
     };
+    result->rng_spec.seed(llama_sampler_get_seed(chain) ^ 0x5bd1e995u);
 
     return result;
 }
@@ -482,7 +508,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -491,6 +517,89 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
     };
+    result->rng_spec = gsmpl->rng_spec;
+    return result;
+}
+
+bool common_sampler_can_couple(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !spec_coupled_enabled() || gsmpl->params.mirostat != 0 || gsmpl->params.temp <= 0.0f) {
+        return false;
+    }
+    const auto & s = gsmpl->params.samplers;
+    return std::find(s.begin(), s.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == s.end();
+}
+
+llama_token common_sampler_draw_draft(struct common_sampler * gsmpl, const llama_token_data_array & cand, std::vector<llama_token_data> & q) {
+    const auto & sp = gsmpl->params;
+    q.assign(cand.data, cand.data + cand.size);
+    if (sp.top_k > 0 && q.size() > (size_t) sp.top_k) {
+        q.resize(sp.top_k);
+    }
+    auto softmax = [&](float temp) {
+        double sum = 0.0;
+        for (auto & c : q) {
+            c.p = expf((c.logit - q[0].logit)/temp);
+            sum += c.p;
+        }
+        for (auto & c : q) {
+            c.p /= sum;
+        }
+    };
+    softmax(1.0f);
+    size_t keep = 0;
+    for (float cum = 0.0f; keep < q.size() && (keep == 0 || (cum < sp.top_p && q[keep].p >= sp.min_p*q[0].p)); ++keep) {
+        cum += q[keep].p;
+    }
+    q.resize(keep);
+    softmax(sp.temp);
+
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(gsmpl->rng_spec);
+    for (const auto & c : q) {
+        u -= c.p;
+        if (u < 0.0) {
+            return c.id;
+        }
+    }
+    return q[0].id;
+}
+
+// Replaces the selection in cur_p (probabilities p of the final chain) by the outcome of the speculative sampling rule
+// for a draft token drawn from q.
+static void select_coupled(common_sampler * gsmpl, llama_token_data_array & cur_p, llama_token draft, const std::vector<llama_token_data> & q) {
+    auto q_of = [&](llama_token id) {
+        for (const auto & c : q) {
+            if (c.id == id) {
+                return c.p;
+            }
+        }
+        return 0.0f;
+    };
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+
+    const double u = dist(gsmpl->rng_spec);
+    double sum = 0.0;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        const auto & c = cur_p.data[i];
+        if (c.id == draft && c.p > 0.0f && u*q_of(draft) < c.p) {
+            cur_p.selected = i;
+            return;
+        }
+        if (c.p > 0.0f) {
+            sum += std::max(0.0f, c.p - q_of(c.id));
+        }
+    }
+    double r = dist(gsmpl->rng_spec)*sum;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        const auto & c = cur_p.data[i];
+        const float w = c.p > 0.0f ? std::max(0.0f, c.p - q_of(c.id)) : 0.0f;
+        if (w > 0.0f) {
+            cur_p.selected = i;
+            r -= w;
+            if (r < 0.0) {
+                return;
+            }
+        }
+    }
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -546,7 +655,35 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+static bool grammar_accepts(struct common_sampler * gsmpl, llama_token id) {
+    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+    llama_sampler_apply(gsmpl->grmr, &single_token_data_array);
+
+    return single_token_data_array.data[0].logit != -INFINITY;
+}
+
+// Samples again on the host after it rejected the token of the backend sampler. Starts from the raw logits and applies
+// every sampler of the chain by itself, because the chain skips the ones that run on the backend.
+static llama_token resample_on_host(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    auto & cur_p = gsmpl->cur_p;
+
+    gsmpl->set_logits(ctx, idx, true);
+    llama_sampler_apply(gsmpl->rbudget, &cur_p);
+    if (grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, &cur_p);
+    }
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); ++i) {
+        llama_sampler_apply(llama_sampler_chain_get(gsmpl->chain, i), &cur_p);
+    }
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+    return cur_p.data[cur_p.selected].id;
+}
+
+static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first,
+        llama_token draft, const std::vector<llama_token_data> * draft_q) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
@@ -570,8 +707,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-
             // A multi-output backend graph can sample later verification rows
             // before accepting an earlier row exhausts the CPU-side reasoning
             // budget.  Routing and logits remain unchanged; only the exact
@@ -579,11 +714,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             const llama_token forced = common_reasoning_budget_get_forced_token(rbudget);
             if (forced != LLAMA_TOKEN_NULL) {
                 id = forced;
+            } else if (draft_q && cur_p.size > 0) {
+                select_coupled(gsmpl, cur_p, draft, *draft_q);
+                if (cur_p.selected >= 0) {
+                    id = cur_p.data[cur_p.selected].id;
+                }
+                cur_p.selected = -1;
             }
-            // A backend-sampled EOS inside an open think block falls through so the CPU chain can mask it and
-            // continue the thought. A forced token must not: the CPU chain would sample from the backend's
-            // candidates, which need not hold it, and lose the closing sequence.
-            if (forced != LLAMA_TOKEN_NULL || !common_reasoning_budget_blocks_eog(rbudget, id)) {
+            const bool grammar_ok = !grammar_should_apply(gsmpl) || (!grammar_first && grammar_accepts(gsmpl, id));
+            // A backend-sampled EOS inside an open think block is sampled again, the CPU masks it and continues the
+            // thought. A forced token is not: that would lose the closing sequence.
+            if (grammar_ok && (forced != LLAMA_TOKEN_NULL || !common_reasoning_budget_blocks_eog(rbudget, id))) {
                 for (size_t i = 0; i < cur_p.size; ++i) {
                     if (cur_p.data[i].id == id) {
                         cur_p.selected = i;
@@ -601,6 +742,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
                 return id;
             }
+            return resample_on_host(gsmpl, ctx, idx);
         }
     }
 
@@ -613,6 +755,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_sampler_apply(chain, &cur_p);
 
+    if (draft_q) {
+        select_coupled(gsmpl, cur_p, draft, *draft_q);
+    }
+
     id = cur_p.data[cur_p.selected].id;
 
     if (grammar_first || !grammar_should_apply(gsmpl)) {
@@ -620,16 +766,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     // check if it the sampled token fits the grammar (grammar-based rejection sampling)
-    {
-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
-
-        llama_sampler_apply(grmr, &single_token_data_array);
-
-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
-        if (is_valid) {
-            return id;
-        }
+    if (grammar_accepts(gsmpl, id)) {
+        return id;
     }
 
     // resampling:
@@ -651,7 +789,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
-std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    return common_sampler_sample_impl(gsmpl, ctx, idx, grammar_first, LLAMA_TOKEN_NULL, nullptr);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, const std::vector<std::vector<llama_token_data>> * draft_probs) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -659,7 +801,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        const auto * q = draft_probs && i < draft_probs->size() && !(*draft_probs)[i].empty() ? &(*draft_probs)[i] : nullptr;
+        const llama_token id = common_sampler_sample_impl(gsmpl, ctx, idxs[i], grammar_first, draft[i], q);
 
         common_sampler_accept(gsmpl, id, true);
 

@@ -270,6 +270,19 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+    // Optional device functions for GGML_SCHED_QUEUE_AHEAD, reached through
+    // ggml_backend_reg_get_proc_address(reg, "ggml_backend_queue_ahead"). They let the scheduler queue device work
+    // that depends on host results before the host has computed them.
+    struct ggml_backend_queue_ahead_i {
+        // computing the graph now only launches work and never waits for the device
+        bool     (*graph_ready)(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+        // set_tensor_async reads src when the device gets there, not during the call
+        bool     (*copy_ready) (ggml_backend_t backend, const struct ggml_tensor * src, const struct ggml_tensor * dst);
+        // later work of the backend waits until flag_set is called with the returned ticket (0: not supported)
+        uint32_t (*flag_wait)  (ggml_backend_t backend);
+        void     (*flag_set)   (ggml_backend_t backend, uint32_t ticket);
+    };
+
 #ifdef  __cplusplus
 }
 #endif

@@ -1216,6 +1216,9 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+
+    // expanded before the output, for fusions that need a node order the output alone does not give
+    std::vector<ggml_tensor *> expand_first;
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
 
@@ -1394,6 +1397,9 @@ struct test_case {
         }
 
         // build graph
+        for (ggml_tensor * t : expand_first) {
+            ggml_build_forward_expand(gf, t);
+        }
         ggml_build_forward_expand(gf, out);
 
         // add sentinels as graph nodes so that they are checked in the callback
@@ -2468,6 +2474,8 @@ struct test_top_k_mask : public test_case {
                     d[i] = name != "top_k" && r % 16 == 0 ? (r % 32 == 0 ? n_kv : -1) : (int32_t) (r % hi);
                 }
                 ggml_backend_tensor_set(t, d.data(), 0, n*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t); // the sentinels
             }
         }
     }
@@ -4179,6 +4187,104 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+
+// one hyper-connection block as in qwen4exp: norm * gamma -> down matvec -> scale -> view -> silu -> up matvec ->
+// gated mean, and the inject columns -> sigmoid -> scale -> hc_post (GGML_CUDA_HC_FUSION, GGML_CUDA_NORM_Q8_1_ROWS)
+struct test_hc_mix_fusion : public test_dsv4_hc {
+    const ggml_type type;
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-3; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_embd, n_tokens);
+    }
+
+    test_hc_mix_fusion(ggml_type type, int64_t n_embd, int64_t n_tokens)
+        : type(type), n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        expand_first.clear();
+        const int64_t n_lo = 256;
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd*hc);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type, n_embd*hc, n_lo + hc);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, type, n_lo, n_embd*hc);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * gamma = ggml_reshape_2d(ctx, w_norm, n_embd, hc);
+        expand_first.push_back(gamma);
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_scale(ctx, x, 2.0f), 1e-6f), gamma);
+        xn = ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens);
+
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/hc);
+        ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], n_lo*sizeof(float));
+        ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+        ggml_tensor * mixed  = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        expand_first.push_back(mixed);
+        out = ggml_dsv4_hc_post(ctx, mixed, x, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// weighted sum of the experts of a tiered MoE: (hot + cold) * weights -> views -> adds -> + shared expert
+// (GGML_CUDA_MOE_COMBINE_FUSION, GGML_CUDA_MOE_COMBINE_ADD)
+struct test_moe_combine_fusion : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert;
+    const int64_t n_tokens;
+    const bool    shared;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_COMBINE_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_expert, n_tokens, shared);
+    }
+
+    test_moe_combine_fusion(int64_t n_embd, int64_t n_expert, int64_t n_tokens, bool shared)
+        : n_embd(n_embd), n_expert(n_expert), n_tokens(n_tokens), shared(shared) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        expand_first.clear();
+        ggml_tensor * hot     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert, n_tokens);
+        ggml_tensor * cold    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert, n_tokens);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, n_tokens);
+        ggml_tensor * shexp   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+
+        ggml_tensor * experts = ggml_mul(ctx, ggml_add(ctx, hot, cold), weights);
+        ggml_set_name(experts, "ffn_moe_weighted-0");
+        std::vector<ggml_tensor *> views;
+        for (int64_t i = 0; i < n_expert; ++i) {
+            views.push_back(ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]));
+            expand_first.push_back(views.back());
+        }
+        ggml_tensor * out = views[0];
+        for (int64_t i = 1; i < n_expert; ++i) {
+            out = ggml_add(ctx, out, views[i]);
+        }
+        if (shared) {
+            out = ggml_add(ctx, out, shexp);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
 
 // GGML_OP_SSM_CONV
 // GGML_OP_MHC_ROUTE + GGML_OP_MHC_MERGE: the streams are the two halves of
@@ -9079,6 +9185,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_F16 }) {
+        for (int64_t n_tokens : { 1, 2, 3, 8, 17 }) {
+            test_cases.emplace_back(new test_hc_mix_fusion(type, 2048, n_tokens));
+            test_cases.emplace_back(new test_hc_mix_fusion(type, 1024, n_tokens));
+        }
+    }
+    for (int64_t n_tokens : { 1, 2, 9 }) {
+        for (bool shared : { false, true }) {
+            test_cases.emplace_back(new test_moe_combine_fusion(2048, 8, n_tokens, shared));
+            test_cases.emplace_back(new test_moe_combine_fusion(300, 5, n_tokens, shared));
+        }
+    }
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

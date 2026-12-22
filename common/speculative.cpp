@@ -1732,6 +1732,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // FFN and head of a draft decode with catch-up rows).
     int32_t catchup_kv_only = 0;
 
+    // LLAMA_SPEC_MTP_NEXT_P_MIN (default 0): draft tokens after the first only follow a token whose top candidate
+    // had at least this probability, so a larger n_max pays its wider verify batches only for confident drafts
+    float next_p_min = 0.0f;
+
     // LLAMA_MTP_KV_HASH=1 (debug, default 0): logs a hash of each sequence's draft cache after the catch-up of a
     // full-size batch, to compare the MTP K/V of two runs (e.g. LLAMA_MTP_CATCHUP_KV_ONLY on and off)
     bool kv_hash = false;
@@ -1756,6 +1760,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+
+        if (const char * v = std::getenv("LLAMA_SPEC_MTP_NEXT_P_MIN")) {
+            next_p_min = (float) std::atof(v);
+        }
 
         // LLAMA_MTP_PROCESS_CHUNK: max tokens per MTP catch-up decode (0 = the draft ubatch)
         if (const char * v = std::getenv("LLAMA_MTP_PROCESS_CHUNK"); v && v[0] != '\0') {
@@ -2285,7 +2293,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = cur_p->data[0].id;
+                llama_token id = cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -2295,14 +2303,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                common_sampler_accept(smpl, id, true);
-
                 auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
 
+                if (dp.smpl && dp.probs) {
+                    dp.probs->emplace_back();
+                    id = common_sampler_draw_draft(dp.smpl, *cur_p, dp.probs->back());
+                }
+
+                common_sampler_accept(smpl, id, true);
+
                 result.push_back(id);
 
-                if (params.n_max <= (int) result.size()) {
+                // LLAMA_SPEC_MTP_NEXT_P_MIN: a further draft token only after a confident one
+                if (params.n_max <= (int) result.size() || cur_p->data[0].p < next_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

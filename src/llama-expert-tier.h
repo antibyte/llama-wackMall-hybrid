@@ -84,11 +84,20 @@ struct llama_model;
 //                               like the lent prefetch regions (default 0)
 //   LLAMA_EXPERT_LEND_COMPUTE_KEEP_MIB - free device memory an own compute buffer must leave;
 //                                        below it the stores lend (default 64)
+//   LLAMA_EXPERT_LEND_KV - 1: the KV memory above the used cells holds more hot experts (CUDA with
+//                          virtual memory management, single KV stream, needs LLAMA_EXPERT_LEND_PARTIAL
+//                          and LLAMA_EXPERT_DECODE_REPLAN_INTERVAL). The KV cache takes it back in
+//                          chunks of 2 MiB before the context grows into it, a later replan fills it
+//                          again when the context is shorter (default 0)
+//   LLAMA_EXPERT_LEND_KV_MIN_CELLS - cells that are never lent (default 4096)
+//   LLAMA_EXPERT_LEND_KV_MARGIN - free cells a replan leaves above the used ones (default 1024)
+//   LLAMA_EXPERT_LEND_KV_FILL - empty slots a replan fills per layer (default 4)
 //   LLAMA_EXPERT_LEND_RESTORE_STAGED - 1: restore lent regions through two pinned staging
 //                                      buffers on their own stream (default 0: one blocking
 //                                      copy per expert slice)
 //   LLAMA_EXPERT_LEND_VERIFY - 1: debug, compare each returned region with the host
-//                              weights before and after its restore (default 0)
+//                              weights before and after its restore, and every hot
+//                              store at each decode replan (default 0)
 //   LLAMA_EXPERT_TAIL_SKIP - R > 0: cold experts that every token of the batch
 //                            routes at 0-based top-k rank >= R are skipped
 //                            (zero contribution, no renormalisation; lossy)
@@ -121,6 +130,16 @@ struct llama_model;
 //   LLAMA_EXPERT_DECODE_REPLAN_FIRST_MARGIN, LLAMA_EXPERT_DECODE_REPLAN_MARGIN - value
 //                                lead a newcomer needs over the resident at the first
 //                                and at later decode replans (default 0)
+//   LLAMA_EXPERT_DECODE_REPLAN_PAYBACK - c > 0: a later replan needs a lead of at least
+//                                c / tokens of the request so far: a longer answer has
+//                                better counts and more tokens left to repay a copy
+//                                (default 0)
+//   LLAMA_EXPERT_DECODE_REPLAN_ASYNC - n > 0: the replan does not wait for its copies. A
+//                                thread uploads the new experts while the decode goes
+//                                on and the n-th graph after the replan uses them
+//                                (default 0)
+//   LLAMA_EXPERT_DECODE_REPLAN_KEEP - weight the earlier counts of the request keep at
+//                                each replan, 0..1 (default 1)
 
 namespace llama_expert_tier {
 
@@ -130,6 +149,15 @@ bool lend_compute_requested();
 
 // the graph this scheduler is about to run writes its compute buffer
 void note_compute(ggml_backend_sched_t sched);
+
+// LLAMA_EXPERT_LEND_KV: allocates the tensors of ctx (n_cells KV cells per row) in chunks the tier can use while the
+// cells are free. nullptr: not requested or not possible, the caller allocates a plain buffer.
+ggml_backend_buffer_t kv_alloc(const void * owner, ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t n_cells);
+// the next graph or copy reads or writes only cells below n_cells: the tier returns its chunks there first
+void kv_use(const void * owner, uint32_t n_cells);
+// clears the chunks the tier does not hold; false: the caller clears the whole buffer
+bool kv_clear(const void * owner, ggml_backend_buffer_t buf);
+void kv_free(const void * owner);
 
 // Mutable tier tensors and count buffers are process-wide and shared by target
 // and MTP draft contexts. Hold this guard from graph construction through the
@@ -165,8 +193,12 @@ void init(const llama_model & model);
 void attach_prefetch_provider(ggml_backend_sched_t sched);
 
 // call before the graph of a ubatch is built or reused: a graph at or below LLAMA_EXPERT_TMAX reads
-// the stores, so the lent regions are restored first
-void begin_ubatch(uint32_t n_tokens);
+// the stores, so the lent regions are restored first. LLAMA_EXPERT_LEND_MTP_KEEP=1 (default 0): not for an MTP graph
+// that reads no store (the MTP catch-up between two prefill batches)
+void begin_ubatch(uint32_t n_tokens, bool mtp);
+
+// call when a scheduler goes away, after its graphs finished
+void release_sched(ggml_backend_sched_t sched);
 
 // LLAMA_EXPERT_PROMPT_REPLAN: counts prompt graphs and, before the first smaller graph after them, swaps the hot set
 // toward the prompt's routing (synchronizes sched first). Call from the compute path only, after begin_ubatch;

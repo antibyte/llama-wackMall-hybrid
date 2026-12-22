@@ -25,6 +25,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <numeric>
@@ -73,6 +74,8 @@ struct store {
     bool is_down  = false;
     bool counts_wide = false; // last harvest came from a >TMAX (prefill) graph
     bool full     = false; // every expert pinned (static hot set): no cold part at all
+    size_t lend_bytes = SIZE_MAX; // leading bytes of w_hot inside its lend region (LLAMA_EXPERT_LEND_KV: the rest is KV memory)
+    size_t own_bytes  = 0;        // LLAMA_EXPERT_LEND_KV: leading bytes of w_hot the tier holds now
 };
 
 // per-layer grouping for stats and online repin
@@ -82,6 +85,7 @@ struct layer_tier {
     int n_slots  = 0; // incl. sentinel slot
     int n_fixed  = 0;
     int sentinel = 0;
+    int n_open   = -1; // LLAMA_EXPERT_LEND_KV: slots [0, n_open) have memory now and may be empty, -1 = all slots are fixed
     store * sd = nullptr; // store holding the down weight (counts source)
     std::vector<std::pair<const ggml_tensor *, store *>> ws;
     std::vector<int32_t> slot_expert; // [n_slots], -1 = empty
@@ -92,6 +96,8 @@ struct layer_tier {
     std::vector<int32_t> dwell;       // [n_slots]
     std::vector<uint32_t> prompt_counts; // [n_expert], prompt selections harvested by update() (replan + stats)
     std::vector<uint32_t> trace_seen; // replan trace: counts already compared with a hot set
+    std::vector<uint32_t> replan_seen; // LLAMA_EXPERT_DECODE_REPLAN_KEEP: counts already in replan_use
+    std::vector<float>    replan_use;  // counts of the request, older ones weigh less
     std::vector<uint8_t>  seed_resident; // [n_expert], fixed residents before the first replan (trace)
     llama_expert_cache::state warm_cache;
     llama_expert_cache::second_hit_admission warm_admission;
@@ -168,6 +174,10 @@ static int      g_replan_ubatch     = 32;
 // A positive interval switches from prompt counts to cumulative small-graph counts for this request.
 static int      g_replan_decode_interval = 0;
 static bool     g_replan_first = true;
+static uint64_t g_replan_seen    = 0;    // tokens of small graphs since request_begin()
+static float    g_replan_payback = 0.0f; // LLAMA_EXPERT_DECODE_REPLAN_PAYBACK
+static float    g_replan_keep    = 1.0f; // LLAMA_EXPERT_DECODE_REPLAN_KEEP
+static int      g_replan_async   = 0;    // LLAMA_EXPERT_DECODE_REPLAN_ASYNC: graphs until the new experts are used
 static float    g_replan_first_margin = 0.0f;
 static float    g_replan_margin = 0.0f;
 static uint32_t g_build_n_tokens    = 0; // tokens of the graph being built (begin_ubatch)
@@ -235,6 +245,8 @@ static ggml_backend_buffer_t g_buf_gpu = nullptr;
 static uint64_t g_lend_restores = 0;
 static double   g_lend_restore_ms = 0.0;
 static bool     g_build_wide = false; // the graph being built has more tokens than LLAMA_EXPERT_TMAX
+static bool     g_build_side = false; // an MTP graph at or below TMAX that left the lent memory lent
+static bool     g_side_reads = false; // an MTP graph reads a store
 
 // Stats and adaptation count all graphs. A replan on its own counts only the selected graph sizes.
 static bool counting_build() {
@@ -242,6 +254,34 @@ static bool counting_build() {
                                                   : g_build_n_tokens >= (uint32_t) g_replan_ubatch;
     return g_collect_counts || (g_replan_trace && g_replan_decode_interval == 0) || (g_replan_max > 0 && count);
 }
+
+// LLAMA_EXPERT_LEND_KV=1 (default 0): the KV memory above the used cells holds more hot experts. The KV buffer is
+// made of chunks, and each hot store is an address range over its own chunks, KV chunks from the end of the context
+// and a shared zero chunk for the sentinel slot. All ranges stay mapped, so captured graphs stay valid: when the
+// context grows into a chunk, only the LUT and the CPU masks change. The decode replan fills slots that are free again.
+struct kv_lease {
+    const void *           owner = nullptr; // the KV cache
+    ggml_backend_buffer_t  buf   = nullptr;
+    std::vector<uint32_t>  first_cell;      // per chunk: the lowest cell it stores
+    std::vector<uint8_t>   lent;            // per chunk: 1 = the tier holds it
+    uint32_t               n_cells = 0;
+    uint32_t               used    = 0;     // cells the current graph needs
+    uint32_t               limit   = 0;     // the tier holds exactly the chunks from this cell on
+};
+struct kv_chunk {
+    size_t   chunk;
+    uint32_t first_cell;
+    int      il;
+    store *  s;
+};
+static kv_lease                          g_kv;
+static std::vector<kv_chunk>             g_kv_chunks;    // in the order the stores got them: highest cells first
+static size_t                            g_kv_held = 0;  // the tier holds g_kv_chunks[0, g_kv_held)
+static const ggml_backend_chunked_i *    g_chunked = nullptr;
+static uint32_t                          g_kv_min_cells = 4096; // LLAMA_EXPERT_LEND_KV_MIN_CELLS: never lent
+static uint32_t                          g_kv_margin    = 1024; // LLAMA_EXPERT_LEND_KV_MARGIN: free cells kept above the used ones
+static int                               g_kv_fill      = 4;    // LLAMA_EXPERT_LEND_KV_FILL: experts per layer and replan
+static uint64_t                          g_kv_taken = 0, g_kv_given = 0, g_kv_filled = 0;
 
 static bool lend_partial_requested() {
     static const bool v = [] {
@@ -445,6 +485,9 @@ static void warm_invariant_abort(const layer_tier & L, const char * where) {
 // LLAMA_EXPERT_LEND_PARTIAL: lent store memory holds the scheduler's staged experts; every tier write into a store
 // first takes the lent regions back (defined with the lend regions below)
 static void reclaim_before_store_write();
+static void finish_uploads(bool sync);
+static bool lend_verify_requested();
+static void verify_all_stores();
 static void clear_prompt_counts();
 static void trace_decode_coverage();
 #if defined(__linux__)
@@ -1133,7 +1176,10 @@ static void fixed_invariant_abort(const layer_tier & L, const char * where) {
     std::vector<int> seen(L.n_expert, 0);
     for (int slot = 0; slot < L.sentinel; ++slot) {
         const int expert = L.slot_expert[slot];
-        if (expert < 0 || expert >= L.n_expert) {
+        if (expert < 0 && (L.n_open >= 0 || g_replan_async > 0)) {
+            continue; // no memory now, or not filled yet
+        }
+        if (expert < 0 || expert >= L.n_expert || (L.n_open >= 0 && slot >= L.n_open)) {
             fail(expert, slot, "fixed slot has no valid expert");
         }
         if (++seen[expert] != 1) {
@@ -1676,6 +1722,7 @@ void request_begin() {
     if (g_replan_max > 0 || g_replan_trace) {
         g_replan_first = true;
         g_replan_tokens = 0;
+        g_replan_seen = 0;
         clear_prompt_counts();
     }
     llama_expert_lookahead::request_begin();
@@ -1988,6 +2035,87 @@ struct restore_writer {
     }
 };
 
+// LLAMA_EXPERT_DECODE_REPLAN_ASYNC=n (default 0): a decode replan only demotes the residents that leave. A thread copies
+// the newcomers into their slots while the next graphs run, and the n-th graph after the replan uses them. The graph
+// count is fixed, so the output does not depend on the speed of the copy. Every other store write waits for it first.
+struct upload_slot  { int il; int slot; int expert; };
+struct upload_piece { ggml_tensor * t; const char * src; size_t off; size_t size; };
+struct slot_uploads {
+    std::vector<upload_slot>  slots;
+    std::vector<upload_piece> pieces;
+    std::future<void>         task;
+    ggml_backend_sched_t      sched  = nullptr; // runs the graphs that read the stores
+    int                       graphs = 0;
+};
+static slot_uploads g_up;
+
+static void start_uploads(ggml_backend_sched_t sched) {
+    if (g_up.slots.empty()) {
+        return;
+    }
+    g_up.sched  = sched;
+    g_up.graphs = 0;
+    g_up.task   = std::async(std::launch::async, [] {
+        restore_writer out;
+        out.staged = true;
+        for (const upload_piece & p : g_up.pieces) {
+            out.write(p.t, p.src, p.off, p.size);
+        }
+        out.finish();
+    });
+}
+
+// the uploaded experts become hot; sync: graphs that read the maps may still run
+static void finish_uploads(bool sync) {
+    if (g_up.slots.empty()) {
+        return;
+    }
+    g_up.task.get();
+    if (sync && g_up.sched) {
+        ggml_backend_sched_synchronize(g_up.sched);
+    }
+    std::vector<uint8_t> changed(g_layers.size(), 0);
+    for (const upload_slot & u : g_up.slots) {
+        layer_tier & L = g_layers[(size_t) u.il];
+        L.lut_host[u.expert]  = u.slot;
+        L.slot_expert[u.slot] = u.expert;
+        changed[(size_t) u.il] = 1;
+    }
+    restore_writer out;
+    out.staged = true;
+    for (auto & L : g_layers) {
+        for (auto & kv : L.ws) {
+            if (changed[(size_t) (&L - g_layers.data())]) {
+                out.write(kv.second->lut, L.lut_host.data(), 0, L.n_expert*sizeof(int32_t));
+            }
+        }
+    }
+    out.finish();
+    std::vector<int32_t> mask;
+    for (auto & L : g_layers) {
+        if (!changed[(size_t) (&L - g_layers.data())]) {
+            continue;
+        }
+        mask.resize(L.n_expert);
+        for (int e = 0; e < L.n_expert; ++e) {
+            mask[e] = L.lut_host[e] == L.sentinel ? 1 : 0;
+        }
+        for (auto & kv : L.ws) {
+            ggml_backend_tensor_set(kv.second->mask, mask.data(), 0, L.n_expert*sizeof(int32_t));
+        }
+        fixed_invariant_abort(L, "finish_uploads");
+    }
+    g_up.slots.clear();
+    g_up.pieces.clear();
+}
+
+void release_sched(ggml_backend_sched_t sched) {
+    if (g_up.sched == sched) {
+        finish_uploads(false);
+        g_up.sched = nullptr;
+    }
+}
+
 // queues the host weights (and the identity LUT of a full store) of a returned region
 static void restore_lend_region_writes(lend_region & r, restore_writer & out) {
     static std::vector<char> zeros;
@@ -2007,16 +2135,18 @@ static void restore_lend_region_writes(lend_region & r, restore_writer & out) {
         } else if (L) {
             for (int64_t e = 0; e < n_expert && e < (int64_t) L->lut_host.size(); ++e) {
                 const int32_t sl = L->lut_host[e];
-                if (sl >= 0 && sl < sentinel) {
+                if (sl >= 0 && sl < sentinel && slice*sl < s->lend_bytes) {
                     out.write(s->w_hot, (const char *) w->data + slice*e, slice*sl, slice);
                 }
             }
         }
         // the sentinel slot stays zero; full stores never route to it, but keep the invariant
-        if (zeros.size() < slice) {
-            zeros.assign(slice, 0);
+        if (slice*(size_t) sentinel < s->lend_bytes) {
+            if (zeros.size() < slice) {
+                zeros.assign(slice, 0);
+            }
+            out.write(s->w_hot, zeros.data(), slice*(size_t) sentinel, slice);
         }
-        out.write(s->w_hot, zeros.data(), slice*(size_t) sentinel, slice);
         if (L) {
             out.write(s->lut, L->lut_host.data(), 0, n_expert*sizeof(int32_t));
         }
@@ -2049,6 +2179,8 @@ static void clear_prompt_counts() {
         }
         std::fill(L.prompt_counts.begin(), L.prompt_counts.end(), 0u);
         std::fill(L.trace_seen.begin(), L.trace_seen.end(), 0u);
+        std::fill(L.replan_seen.begin(), L.replan_seen.end(), 0u);
+        std::fill(L.replan_use.begin(), L.replan_use.end(), 0.0f);
     }
 }
 
@@ -2099,11 +2231,14 @@ static std::pair<uintptr_t, uintptr_t> slice_pages(const void * p, size_t size, 
 }
 #endif
 
-static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt, restore_writer & out, size_t & bytes,
+static int prompt_replan_layer(layer_tier & L, const std::vector<float> & cnt, restore_writer & out, size_t & bytes,
         std::vector<std::pair<uintptr_t, uintptr_t>> & promoted) {
     ensure_seed_resident(L);
     // Both terms are shares, so the margin is independent of request length.
-    const double margin = g_replan_first ? g_replan_first_margin : g_replan_margin;
+    double margin = g_replan_first ? g_replan_first_margin : g_replan_margin;
+    if (!g_replan_first && g_replan_seen > 0) {
+        margin = std::max(margin, (double) g_replan_payback/(double) g_replan_seen);
+    }
     double cnt_sum = 0.0;
     double score_sum = 0.0;
     for (int e = 0; e < L.n_expert; ++e) {
@@ -2114,9 +2249,12 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
     const double ks = score_sum > 0.0 ? g_replan_seed_weight/score_sum : 0.0;
     auto value = [&](int e) { return kc*cnt[e] + ks*std::max(0.0f, L.score[e]); };
 
-    const int n_fixed = L.sentinel;
-    std::vector<int> victims(n_fixed);
-    std::iota(victims.begin(), victims.end(), 0);
+    std::vector<int> victims;
+    std::vector<int> vacant;
+    for (int slot = 0; slot < (L.n_open >= 0 ? L.n_open : L.sentinel); ++slot) {
+        (L.slot_expert[slot] < 0 ? vacant : victims).push_back(slot);
+    }
+    const int n_fill = std::min((int) vacant.size(), g_kv_fill);
     std::sort(victims.begin(), victims.end(), [&](int a, int b) {
         const int ea = L.slot_expert[a];
         const int eb = L.slot_expert[b];
@@ -2126,7 +2264,7 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
     });
     std::vector<int> cands;
     for (int e = 0; e < L.n_expert; ++e) {
-        if (L.lut_host[e] == L.sentinel && cnt[e] >= 2) {
+        if (L.lut_host[e] == L.sentinel && (cnt[e] >= 1.5f || n_fill > 0)) {
             cands.push_back(e);
         }
     }
@@ -2136,19 +2274,22 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
         return va != vb ? va > vb : L.score[a] > L.score[b];
     };
     if (g_replan_decode_interval > 0) {
-        std::partial_sort(cands.begin(), cands.begin() + std::min(g_replan_max, (int) cands.size()), cands.end(), better);
+        std::partial_sort(cands.begin(), cands.begin() + std::min(n_fill + g_replan_max, (int) cands.size()), cands.end(), better);
     } else {
         std::sort(cands.begin(), cands.end(), better);
     }
 
-    const int limit = std::min({ g_replan_max, (int) victims.size(), (int) cands.size() });
+    // empty slots first (no margin, nobody leaves), then swaps
+    const int fills = std::min(n_fill, (int) cands.size());
+    const int limit = fills + std::min({ g_replan_max, (int) victims.size(), (int) cands.size() - fills });
     std::vector<int32_t> next_lut = L.lut_host;
+    const bool later = g_replan_async > 0 && g_replan_decode_interval > 0 && out.staged;
     int n = 0;
     for (; n < limit; ++n) {
-        const int slot     = victims[n];
+        const int slot      = n < fills ? vacant[n] : victims[n - fills];
         const int incumbent = L.slot_expert[slot];
-        const int expert   = cands[n];
-        if (value(expert) <= value(incumbent) + margin) {
+        const int expert    = cands[n];
+        if (incumbent >= 0 && (cnt[expert] < 1.5f || value(expert) <= value(incumbent) + margin)) {
             break;
         }
         for (auto & kv : L.ws) {
@@ -2160,16 +2301,20 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
                         L.il, w->name, slice, w->nb[2], st.w_hot->nb[2]);
                 abort();
             }
-            out.write(st.w_hot, (const char *) w->data + slice*expert, slice*slot, slice);
+            if (later) {
+                g_up.pieces.push_back({st.w_hot, (const char *) w->data + slice*expert, slice*slot, slice});
+            } else {
+                out.write(st.w_hot, (const char *) w->data + slice*expert, slice*slot, slice);
+            }
             bytes += slice;
 #if defined(__linux__)
             // the demoted expert runs on the CPU from now on: its host pages left the page cache long ago (the RAM
             // lock holds cold experts only), read them now instead of faulting them in during the decode
-            if (g_replan_pages >= 1) {
+            if (g_replan_pages >= 1 && incumbent >= 0) {
                 const auto r = slice_pages((const char *) w->data + slice*incumbent, slice, false);
                 prefetch_slab(w->data, r.first, r.second);
             }
-            if (g_replan_pages >= 2) {
+            if (g_replan_pages >= 2 && !later) {
                 const auto r = slice_pages((const char *) w->data + slice*expert, slice, true);
                 if (r.second > r.first) {
                     promoted.push_back(r);
@@ -2177,9 +2322,18 @@ static int prompt_replan_layer(layer_tier & L, const std::vector<uint32_t> & cnt
             }
 #endif
         }
-        next_lut[incumbent] = L.sentinel;
-        next_lut[expert]    = slot;
-        L.slot_expert[slot] = expert;
+        if (incumbent >= 0) {
+            next_lut[incumbent] = L.sentinel;
+        } else {
+            g_kv_filled++;
+        }
+        if (later) {
+            L.slot_expert[slot] = -1;
+            g_up.slots.push_back({L.il, slot, expert});
+        } else {
+            next_lut[expert]    = slot;
+            L.slot_expert[slot] = expert;
+        }
     }
     if (n == 0) {
         return 0;
@@ -2212,7 +2366,7 @@ static void trace_decode_coverage() {
             seed  += L.seed_resident[e] ? n : 0;
             sorted[e] = n;
         }
-        const int k = std::min(L.sentinel, L.n_expert);
+        const int k = std::min(L.n_open >= 0 ? L.n_open : L.sentinel, L.n_expert);
         std::partial_sort(sorted.begin(), sorted.begin() + k, sorted.end(), std::greater<uint32_t>());
         for (int i = 0; i < k; ++i) {
             best += sorted[i];
@@ -2226,16 +2380,205 @@ static void trace_decode_coverage() {
     g_trace_total  = 0;
 }
 
+// slots of a layer whose memory the tier holds in every store
+static int kv_open_slots(const layer_tier & L) {
+    size_t n = SIZE_MAX;
+    for (const auto & [w, s] : L.ws) {
+        n = std::min(n, s->own_bytes/(ggml_nbytes(w)/L.n_expert));
+    }
+    return (int) std::min(n, (size_t) L.sentinel);
+}
+
+// the context grew: chunks below the limit go back to the KV cache, zeroed like the cells it never used
+static void kv_take_back() {
+    size_t held = g_kv_held;
+    while (held > 0 && g_kv_chunks[held - 1].first_cell < g_kv.limit) {
+        held--;
+    }
+    if (held == g_kv_held) {
+        return;
+    }
+    // graphs of any context may still read the slots
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(g_kv.buf);
+    g_chunked->synchronize(buft);
+    finish_uploads(false);
+    const size_t chunk_size = g_chunked->chunk_size(buft);
+    std::vector<uint8_t> touched(g_layers.size(), 0);
+    for (size_t i = held; i < g_kv_held; ++i) {
+        g_kv_chunks[i].s->own_bytes -= chunk_size;
+        touched[(size_t) g_kv_chunks[i].il] = 1;
+    }
+    std::vector<int32_t> mask;
+    for (auto & L : g_layers) {
+        if (L.ws.empty() || !touched[(size_t) L.il]) {
+            continue;
+        }
+        const int n_open = kv_open_slots(L);
+        bool changed = false;
+        for (int slot = n_open; slot < L.n_open; ++slot) {
+            const int expert = L.slot_expert[slot];
+            if (expert >= 0) {
+                L.lut_host[expert]  = L.sentinel;
+                L.slot_expert[slot] = -1;
+                changed = true;
+            }
+        }
+        L.n_open = n_open;
+        if (!changed) {
+            continue;
+        }
+        mask.resize(L.n_expert);
+        for (int e = 0; e < L.n_expert; ++e) {
+            mask[e] = L.lut_host[e] == L.sentinel ? 1 : 0;
+        }
+        for (auto & [w, s] : L.ws) {
+            ggml_backend_tensor_set(s->lut,  L.lut_host.data(), 0, L.n_expert*sizeof(int32_t));
+            ggml_backend_tensor_set(s->mask, mask.data(),       0, L.n_expert*sizeof(int32_t));
+        }
+        fixed_invariant_abort(L, "kv_take_back");
+    }
+    for (size_t i = held; i < g_kv_held; ++i) {
+        g_chunked->zero(g_kv.buf, g_kv_chunks[i].chunk, 1);
+        g_kv.lent[g_kv_chunks[i].chunk] = 0;
+    }
+    g_kv_taken += g_kv_held - held;
+    g_kv_held = held;
+}
+
+// a replan point: chunks the context no longer uses open slots again. The caller synchronized the target's scheduler.
+static void kv_reopen() {
+    if (!g_kv.owner || g_kv_chunks.empty()) {
+        return;
+    }
+    // the margin only delays the lending: raising the limit here would leave the chunks below it with the tier while
+    // kv_use takes them for returned
+    const uint32_t limit = std::max(g_kv_min_cells, std::min(g_kv.used + g_kv_margin, g_kv.n_cells));
+    if (limit >= g_kv.limit) {
+        return;
+    }
+    g_kv.limit = limit;
+    const size_t before     = g_kv_held;
+    const size_t chunk_size = g_chunked->chunk_size(ggml_backend_buffer_get_type(g_kv.buf));
+    while (g_kv_held < g_kv_chunks.size() && g_kv_chunks[g_kv_held].first_cell >= g_kv.limit) {
+        const kv_chunk & c = g_kv_chunks[g_kv_held++];
+        c.s->own_bytes += chunk_size;
+        g_kv.lent[c.chunk] = 1;
+    }
+    if (g_kv_held == before) {
+        return;
+    }
+    g_kv_given += g_kv_held - before;
+    for (auto & L : g_layers) {
+        if (!L.ws.empty() && L.n_open >= 0) {
+            L.n_open = kv_open_slots(L);
+        }
+    }
+}
+
+ggml_backend_buffer_t kv_alloc(const void * owner, ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t n_cells) {
+    const char * env = getenv("LLAMA_EXPERT_LEND_KV");
+    if (!env || atoi(env) == 0 || g_kv.owner || !g_layers.empty() || (!g_configured_enabled && !explicitly_requested_by_env())) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    g_chunked = reg ? (const ggml_backend_chunked_i *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_chunked") : nullptr;
+    const size_t chunk_size = g_chunked ? g_chunked->chunk_size(buft) : 0;
+    if (chunk_size == 0) {
+        TIER_LOG("expert_tier: LLAMA_EXPERT_LEND_KV needs a backend with chunked buffers (CUDA)\n");
+        return nullptr;
+    }
+    // tensors of whole chunks start at a chunk, so that a chunk holds cells of one tensor
+    std::vector<std::pair<ggml_tensor *, size_t>> at;
+    size_t size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src) {
+            continue;
+        }
+        const size_t n = ggml_backend_buft_get_alloc_size(buft, t);
+        size = GGML_PAD(size, n >= chunk_size ? chunk_size : ggml_backend_buft_get_alignment(buft));
+        at.push_back({t, size});
+        size += n;
+    }
+    const size_t n_chunks = (size + chunk_size - 1)/chunk_size;
+    ggml_backend_buffer_t buf = n_chunks > 0 ? g_chunked->alloc(buft, n_chunks) : nullptr;
+    if (!buf) {
+        return nullptr;
+    }
+    g_kv         = {};
+    g_kv.owner   = owner;
+    g_kv.buf     = buf;
+    g_kv.n_cells = n_cells;
+    g_kv.lent.assign(n_chunks, 0);
+    g_kv.first_cell.assign(n_chunks, UINT32_MAX);
+    char * base = (char *) ggml_backend_buffer_get_base(buf);
+    for (const auto & [t, off] : at) {
+        ggml_backend_tensor_alloc(buf, t, base + off);
+        const bool by_cell = t->ne[1] == (int64_t) n_cells && t->ne[2] == 1 && t->ne[3] == 1;
+        for (size_t c = off/chunk_size; c*chunk_size < off + ggml_nbytes(t); ++c) {
+            const size_t start = std::max(c*chunk_size, off) - off;
+            g_kv.first_cell[c] = std::min(g_kv.first_cell[c], by_cell ? (uint32_t) (start/t->nb[1]) : 0u);
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src && !t->buffer) {
+            ggml_backend_view_init(t);
+        }
+    }
+    return buf;
+}
+
+void kv_use(const void * owner, uint32_t n_cells) {
+    if (!g_kv.owner || g_kv.owner != owner) {
+        return;
+    }
+    g_kv.used = n_cells;
+    if (n_cells > g_kv.limit) {
+        g_kv.limit = n_cells;
+        kv_take_back();
+    }
+    GGML_ASSERT((g_kv_held == 0 || g_kv_chunks[g_kv_held - 1].first_cell >= n_cells) && "the expert tier holds KV cells in use");
+}
+
+bool kv_clear(const void * owner, ggml_backend_buffer_t buf) {
+    if (!g_kv.owner || g_kv.owner != owner || g_kv.buf != buf || g_kv_held == 0) {
+        return false;
+    }
+    for (size_t c = 0; c < g_kv.lent.size();) {
+        size_t n = 0;
+        while (c + n < g_kv.lent.size() && !g_kv.lent[c + n]) {
+            n++;
+        }
+        if (n > 0) {
+            g_chunked->zero(buf, c, n);
+        }
+        c += n + 1;
+    }
+    return true;
+}
+
+void kv_free(const void * owner) {
+    if (g_kv.owner && g_kv.owner == owner) {
+        // the hot stores still map the chunks they hold
+        g_kv.owner = nullptr;
+        g_kv.buf   = nullptr;
+    }
+}
+
 void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigger) {
     if ((g_replan_max <= 0 && !g_replan_trace) || g_layers.empty()) {
         return;
     }
     const bool decode = g_replan_decode_interval > 0;
+    if (may_trigger && !g_up.slots.empty() && ++g_up.graphs >= g_replan_async) {
+        finish_uploads(true);
+    }
     const uint64_t window = decode && !g_replan_first ? g_replan_decode_interval : g_replan_min_tokens;
     if (decode) {
         if (!may_trigger || n_tokens > (uint32_t) g_tmax) {
             return;
         }
+        g_replan_seen += n_tokens;
         if (g_replan_tokens == 0 || g_replan_tokens < window) {
             g_replan_tokens += n_tokens;
             return;
@@ -2263,6 +2606,11 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
 
     const auto t0 = std::chrono::steady_clock::now();
     reclaim_before_store_write();
+    if (lend_verify_requested()) {
+        verify_all_stores();
+    }
+    kv_reopen();
+    const uint64_t filled0 = g_kv_filled;
     ggml_backend_buffer_t dst = nullptr;
     for (const auto & L : g_layers) {
         if (!L.ws.empty()) {
@@ -2276,7 +2624,7 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
     size_t bytes = 0;
     int swaps = 0;
     std::vector<layer_tier *> changed;
-    std::vector<uint32_t> cnt;
+    std::vector<float> cnt;
     std::vector<std::pair<uintptr_t, uintptr_t>> promoted;
     for (auto & L : g_layers) {
         if (L.warm_enabled || L.ws.empty() || !L.sd || !L.sd->counts || !L.sd->counts->data || L.sd->full) {
@@ -2285,7 +2633,17 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
         const int32_t * c = (const int32_t *) L.sd->counts->data;
         cnt.assign(L.n_expert, 0);
         for (int e = 0; e < L.n_expert; ++e) {
-            cnt[e] = (uint32_t) std::max<int32_t>(0, c[e]) + (e < (int) L.prompt_counts.size() ? L.prompt_counts[e] : 0u);
+            cnt[e] = (float) ((uint32_t) std::max<int32_t>(0, c[e]) + (e < (int) L.prompt_counts.size() ? L.prompt_counts[e] : 0u));
+        }
+        if (decode && g_replan_keep < 1.0f) {
+            L.replan_seen.resize(L.n_expert, 0);
+            L.replan_use.resize(L.n_expert, 0.0f);
+            for (int e = 0; e < L.n_expert; ++e) {
+                const uint32_t n = (uint32_t) cnt[e];
+                L.replan_use[e]  = g_replan_keep*(L.replan_use[e] + (float) (n - std::min(n, L.replan_seen[e])));
+                L.replan_seen[e] = n;
+            }
+            cnt = L.replan_use;
         }
         const int n = prompt_replan_layer(L, cnt, out, bytes, promoted);
         if (n > 0) {
@@ -2313,6 +2671,7 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
         }
         fixed_invariant_abort(*L, "prompt_replan");
     }
+    start_uploads(sched);
     if (!decode) {
         clear_prompt_counts();
     }
@@ -2321,10 +2680,141 @@ void prompt_replan(ggml_backend_sched_t sched, uint32_t n_tokens, bool may_trigg
     g_replan_swaps += (uint64_t) swaps;
     if (!decode || g_replan_first || swaps > 0) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        TIER_LOG("expert_tier: %s replan after %llu tokens: %d swaps in %zu layers, %.1f MiB %s, %.1f ms\n",
-                decode ? "decode" : "prompt", (unsigned long long) counted, swaps, changed.size(), bytes/1048576.0, out.staged ? "staged" : "blocking", ms);
+        const int fills = (int) (g_kv_filled - filled0);
+        TIER_LOG("expert_tier: %s replan after %llu tokens: %d swaps, %d fills in %zu layers, %.1f MiB %s, %.1f ms\n",
+                decode ? "decode" : "prompt", (unsigned long long) counted, swaps - fills, fills, changed.size(), bytes/1048576.0, g_up.slots.empty() ? (out.staged ? "staged" : "blocking") : "in the background", ms);
     }
     g_replan_first = false;
+}
+
+// layout of the hot stores with LLAMA_EXPERT_LEND_KV
+struct kv_plan_store {
+    ggml_tensor * w     = nullptr;
+    size_t        slice = 0;
+    size_t        first = 0;          // its own chunks: [first, first + own) of the arena
+    size_t        own   = 0;
+    size_t        base  = 0;          // offset of its address range in the window buffer
+    std::vector<size_t> kv;           // indices into kv_plan::order
+};
+struct kv_plan_layer {
+    std::vector<kv_plan_store> stores;
+    int n_own    = 0; // slots without KV memory
+    int n_open   = 0; // slots with all of it
+    int sentinel = 0; // the first slot that lies in zero chunks in every store
+};
+struct kv_plan {
+    std::vector<kv_plan_layer> layers;
+    std::vector<size_t>        order; // chunks of the KV buffer, highest cells first
+    ggml_backend_buffer_t      arena  = nullptr;
+    ggml_backend_buffer_t      zero   = nullptr;
+    ggml_backend_buffer_t      window = nullptr;
+};
+
+// Every step gives the layer with the fewest slots the chunks its next slot needs in each of its weights.
+static bool kv_plan_build(kv_plan & plan, ggml_backend_buffer_type_t buft, size_t arena_bytes, int n_expert) {
+    const size_t cs = g_chunked->chunk_size(buft);
+    for (size_t c = 0; c < g_kv.first_cell.size(); ++c) {
+        if (g_kv.first_cell[c] != UINT32_MAX && g_kv.first_cell[c] >= g_kv.limit) {
+            plan.order.push_back(c);
+        }
+    }
+    std::stable_sort(plan.order.begin(), plan.order.end(), [](size_t a, size_t b) { return g_kv.first_cell[a] > g_kv.first_cell[b]; });
+
+    const auto distribute = [&](size_t n_chunks, bool own) {
+        size_t next = 0;
+        std::vector<uint8_t> done(plan.layers.size(), 0);
+        for (;;) {
+            kv_plan_layer * best = nullptr;
+            for (size_t il = 0; il < plan.layers.size(); ++il) {
+                kv_plan_layer & l = plan.layers[il];
+                if (!done[il] && !l.stores.empty() && l.n_open < n_expert && (!best || l.n_open < best->n_open)) {
+                    best = &l;
+                }
+            }
+            if (!best) {
+                return next;
+            }
+            const auto missing = [&](const kv_plan_store & st) {
+                const size_t need = ((size_t) (best->n_open + 1)*st.slice + cs - 1)/cs;
+                const size_t have = st.own + st.kv.size();
+                return need > have ? need - have : 0;
+            };
+            size_t need = 0;
+            for (const auto & st : best->stores) {
+                need += missing(st);
+            }
+            if (next + need > n_chunks) {
+                done[(size_t) (best - plan.layers.data())] = 1;
+                continue;
+            }
+            for (auto & st : best->stores) {
+                for (size_t n = missing(st); n > 0; --n, ++next) {
+                    if (own) {
+                        st.own++;
+                    } else {
+                        st.kv.push_back(next);
+                    }
+                }
+            }
+            best->n_open++;
+            best->n_own += own ? 1 : 0;
+        }
+    };
+    const size_t n_arena = distribute(arena_bytes/cs, true);
+    if (n_arena == 0) {
+        return false;
+    }
+    const size_t n_kv = distribute(plan.order.size(), false);
+    plan.order.resize(n_kv);
+
+    plan.arena = g_chunked->alloc(buft, n_arena);
+    plan.zero  = plan.arena ? g_chunked->alloc(buft, 1) : nullptr;
+    if (!plan.zero) {
+        if (plan.arena) {
+            ggml_backend_buffer_free(plan.arena);
+        }
+        return false;
+    }
+    g_chunked->zero(plan.zero, 0, 1);
+
+    std::vector<ggml_backend_chunk_ref> refs;
+    size_t first = 0;
+    for (auto & l : plan.layers) {
+        for (const auto & st : l.stores) {
+            l.sentinel = std::max(l.sentinel, (int) (((st.own + st.kv.size())*cs + st.slice - 1)/st.slice));
+        }
+        for (auto & st : l.stores) {
+            st.base  = refs.size()*cs;
+            st.first = first;
+            for (size_t i = 0; i < st.own; ++i) {
+                refs.push_back({plan.arena, first++});
+            }
+            for (size_t i : st.kv) {
+                refs.push_back({g_kv.buf, plan.order[i]});
+            }
+            while (refs.size()*cs < st.base + (size_t) (l.sentinel + 1)*st.slice) {
+                refs.push_back({plan.zero, 0});
+            }
+        }
+    }
+    plan.window = g_chunked->alias(buft, refs.data(), refs.size());
+    if (!plan.window) {
+        ggml_backend_buffer_free(plan.arena);
+        ggml_backend_buffer_free(plan.zero);
+        return false;
+    }
+    int own_min = INT32_MAX, own_max = 0, open_min = INT32_MAX, open_max = 0;
+    for (const auto & l : plan.layers) {
+        if (!l.stores.empty()) {
+            own_min  = std::min(own_min,  l.n_own);
+            own_max  = std::max(own_max,  l.n_own);
+            open_min = std::min(open_min, l.n_open);
+            open_max = std::max(open_max, l.n_open);
+        }
+    }
+    TIER_LOG("expert_tier: LLAMA_EXPERT_LEND_KV: %d..%d hot slots/layer in %.0f MiB, up to %d..%d with %.0f of %.0f MiB of the KV cache while the context is short\n",
+            own_min, own_max, n_arena*cs/1048576.0, open_min, open_max, n_kv*cs/1048576.0, ggml_backend_buffer_get_size(g_kv.buf)/1048576.0);
+    return true;
 }
 
 // Runs of adjacent partial stores, each cut once it holds a prefetch slot (the largest host expert weight). A run
@@ -2437,12 +2927,12 @@ static bool lend_get(void * user, int slot, size_t size, ggml_backend_buffer_t *
 
 // LLAMA_EXPERT_LEND_VERIFY=1 (debug, default 0): reads a returned region back before and after its restore and
 // compares the pinned slots, the sentinel slot and the LUT of every store with the host weights
-static size_t lend_region_mismatches(const lend_region & r, size_t & n_slots_checked) {
+static size_t store_mismatches(const std::vector<std::pair<store *, const ggml_tensor *>> & stores, size_t & n_slots_checked) {
     size_t n_bad = 0;
     n_slots_checked = 0;
     std::vector<char> got;
     std::vector<int32_t> lut;
-    for (const auto & [s, w] : r.stores) {
+    for (const auto & [s, w] : stores) {
         const int64_t n_expert = w->ne[2];
         const size_t  slice    = ggml_nbytes(w)/n_expert;
         const size_t  n_slots  = ggml_nbytes(s->w_hot)/slice;
@@ -2477,6 +2967,23 @@ static size_t lend_region_mismatches(const lend_region & r, size_t & n_slots_che
         n_bad += lut != L.lut_host;
     }
     return n_bad;
+}
+
+static size_t lend_region_mismatches(const lend_region & r, size_t & n_slots_checked) {
+    return store_mismatches(r.stores, n_slots_checked);
+}
+
+// the same check for every store at a decode replan: finds slots the KV cache wrote into
+static void verify_all_stores() {
+    std::vector<std::pair<store *, const ggml_tensor *>> stores;
+    for (const auto & L : g_layers) {
+        for (const auto & [w, s] : L.ws) {
+            stores.push_back({s, w});
+        }
+    }
+    size_t n = 0;
+    const size_t n_bad = store_mismatches(stores, n);
+    TIER_LOG("expert_tier: verify at a replan: %zu stores, %zu slots, %zu mismatches\n", stores.size(), n, n_bad);
 }
 
 static bool lend_verify_requested() {
@@ -2627,6 +3134,7 @@ static void reclaim_lent_regions() {
 }
 
 static void reclaim_before_store_write() {
+    finish_uploads(true);
     for (const auto & r : g_lend) {
         if (r.slot >= 0) {
             reclaim_lent_regions();
@@ -2667,6 +3175,13 @@ static void drain_async_for_lend() {
 
 // a store read by a graph above LLAMA_EXPERT_TMAX (e.g. the rows of the last layer cut to the outputs) stays home
 static void note_store_read(const store & s) {
+    if (g_build_side) {
+        g_side_reads = true;
+        g_build_side = false;
+        reclaim_lent_regions();
+        reclaim_lent_compute();
+        restore_dirty_regions();
+    }
     if (!g_build_wide || g_lend.empty()) {
         return;
     }
@@ -2699,18 +3214,26 @@ static void note_store_read(const store & s) {
     }
 }
 
-void begin_ubatch(uint32_t n_tokens) {
+void begin_ubatch(uint32_t n_tokens, bool mtp) {
     g_build_n_tokens = n_tokens;
     // full-layer lending (LLAMA_EXPERT_HOT_SET) keeps its split-time hand-back unchanged
     if (!lend_partial_requested()) {
         return;
     }
     const bool wide = n_tokens > (uint32_t) g_tmax;
+    if (wide) {
+        finish_uploads(true); // the stores may be lent now
+    }
     if (wide && !g_build_wide && !g_lend.empty()) {
         drain_async_for_lend();
     }
     g_build_wide = wide;
-    if (!g_build_wide) {
+    static const bool mtp_keep = [] {
+        const char * e = getenv("LLAMA_EXPERT_LEND_MTP_KEEP");
+        return e && atoi(e) != 0;
+    }();
+    g_build_side = mtp_keep && mtp && !wide && !g_side_reads;
+    if (!g_build_wide && !g_build_side) {
         reclaim_lent_regions();
         reclaim_lent_compute();
         restore_dirty_regions();
@@ -2871,6 +3394,20 @@ void init(const llama_model & model) {
         };
         g_replan_margin = margin("LLAMA_EXPERT_DECODE_REPLAN_MARGIN", 0.0f);
         g_replan_first_margin = margin("LLAMA_EXPERT_DECODE_REPLAN_FIRST_MARGIN", g_replan_margin);
+        g_replan_keep = margin("LLAMA_EXPERT_DECODE_REPLAN_KEEP", 1.0f);
+        g_replan_async = 0;
+        if (const char * e = getenv("LLAMA_EXPERT_DECODE_REPLAN_ASYNC")) {
+            if (!parse_nonnegative_int(e, g_replan_async)) {
+                TIER_LOG("expert_tier: invalid LLAMA_EXPERT_DECODE_REPLAN_ASYNC='%s'; expected >= 0\n", e);
+                g_replan_async = 0;
+            }
+        }
+        g_replan_payback = 0.0f;
+        const char * payback = getenv("LLAMA_EXPERT_DECODE_REPLAN_PAYBACK");
+        if (payback && !parse_ascii_float(payback, g_replan_payback, 0.0f, 1000.0f)) {
+            TIER_LOG("expert_tier: invalid LLAMA_EXPERT_DECODE_REPLAN_PAYBACK='%s'; expected 0..1000\n", payback);
+            g_replan_payback = 0.0f;
+        }
     } else {
         g_replan_decode_interval = 0;
     }
@@ -3477,6 +4014,45 @@ void init(const llama_model & model) {
         return;
     }
     ggml_backend_buffer_type_t buft_gpu = ggml_backend_dev_buffer_type(dev);
+
+    // LLAMA_EXPERT_LEND_KV: the budget of S slots and a sentinel becomes chunks, KV chunks come on top
+    kv_plan plan;
+    bool kv_mode = false;
+    if (g_kv.owner) {
+        const auto env_u32 = [](const char * name, uint32_t def) {
+            int v = 0;
+            return parse_nonnegative_int(getenv(name), v) ? (uint32_t) v : def;
+        };
+        g_kv_min_cells = env_u32("LLAMA_EXPERT_LEND_KV_MIN_CELLS", 4096);
+        g_kv_margin    = env_u32("LLAMA_EXPERT_LEND_KV_MARGIN", 1024);
+        g_kv_fill      = (int) env_u32("LLAMA_EXPERT_LEND_KV_FILL", 4);
+        g_kv.limit     = std::max(g_kv_min_cells, g_kv.used);
+        if (g_adapt || g_W > 0 || g_variable_placement || g_hot_set_mode || !lend_partial_requested() ||
+                g_replan_max <= 0 || g_replan_decode_interval <= 0 || ggml_backend_buffer_get_type(g_kv.buf) != buft_gpu) {
+            TIER_LOG("%s: LLAMA_EXPERT_LEND_KV needs the static fixed tier with LLAMA_EXPERT_LEND_PARTIAL and the decode replan; off\n", __func__);
+        } else {
+            plan.layers.resize(n_layer);
+            for (int il = 0; il < n_layer; ++il) {
+                const llama_layer & l = model.layers[il];
+                if (il >= (int) heat.size() || heat[il].empty()) {
+                    continue;
+                }
+                for (ggml_tensor * w : {l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps, l.ffn_gate_up_exps}) {
+                    if (w && ggml_backend_buffer_is_host(w->buffer) && tier_canon(w) == w && w->ne[3] == 1 && (int) w->ne[2] == n_expert) {
+                        kv_plan_store st;
+                        st.w     = w;
+                        st.slice = ggml_nbytes(w)/n_expert;
+                        plan.layers[il].stores.push_back(st);
+                    }
+                }
+            }
+            kv_mode = kv_plan_build(plan, buft_gpu, (size_t) (g_S + 1)*bytes_per_slot_all_layers, n_expert);
+            if (!kv_mode) {
+                TIER_LOG("%s: LLAMA_EXPERT_LEND_KV: cannot map the hot stores, using plain ones\n", __func__);
+            }
+        }
+    }
+    static ggml_context * ctx_window = nullptr; // owned for process lifetime
     ggml_backend_buffer_type_t buft_cpu = ggml_backend_cpu_buffer_type();
 
     struct ggml_init_params ip_gpu = {
@@ -3491,6 +4067,9 @@ void init(const llama_model & model) {
     };
     g_ctx_gpu = ggml_init(ip_gpu);
     g_ctx_cpu = ggml_init(ip_cpu);
+    if (kv_mode) {
+        ctx_window = ggml_init(ip_gpu);
+    }
 
     std::vector<int32_t> lut_host(n_expert);
     std::vector<int32_t> mask_host(n_expert);
@@ -3502,7 +4081,7 @@ void init(const llama_model & model) {
     for (int il = 0; il < n_layer; il++) {
         const llama_layer & l = model.layers[il];
         const int fixed_s = g_hot_set_mode ? (int) g_hot_set[model.hparams.loop_layer(il)].size() :
-            g_variable_placement ? g_placement.layers[il].fixed_slots : g_S;
+            g_variable_placement ? g_placement.layers[il].fixed_slots : kv_mode ? plan.layers[il].n_open : g_S;
 
         // top-S experts of this layer by heat
         std::vector<int32_t> top;
@@ -3539,7 +4118,7 @@ void init(const llama_model & model) {
             }
         }
 
-        const int sentinel = (g_adapt || g_W > 0) ? fixed_s + g_W : (int) top.size();
+        const int sentinel = (g_adapt || g_W > 0) ? fixed_s + g_W : kv_mode ? plan.layers[il].sentinel : (int) top.size();
         std::fill(lut_host.begin(),  lut_host.end(),  (int32_t) sentinel);
         std::fill(mask_host.begin(), mask_host.end(), 1);
         for (int s = 0; s < (int) top.size(); s++) {
@@ -3557,8 +4136,8 @@ void init(const llama_model & model) {
             const size_t slice = ggml_nbytes(w)/n_expert;
 
             store s;
-            const int n_slots = g_W > 0 ? fixed_s + g_W + 1 : (g_adapt ? fixed_s + 1 : (int) top.size() + 1);
-            s.w_hot  = ggml_new_tensor_3d(g_ctx_gpu, w->type, w->ne[0], w->ne[1], n_slots);
+            const int n_slots = sentinel + 1;
+            s.w_hot  = ggml_new_tensor_3d(kv_mode ? ctx_window : g_ctx_gpu, w->type, w->ne[0], w->ne[1], n_slots);
             s.lut    = ggml_new_tensor_2d(g_ctx_gpu, GGML_TYPE_I32, 1, n_expert);
             s.mask   = ggml_new_tensor_1d(g_ctx_cpu, GGML_TYPE_I32, n_expert);
             s.counts = ggml_new_tensor_1d(g_ctx_cpu, GGML_TYPE_I32, n_expert + 1);
@@ -3568,11 +4147,21 @@ void init(const llama_model & model) {
             s.full    = !g_adapt && g_W == 0 && (int) top.size() == n_expert;
 
             ggml_set_name(s.w_hot, (std::string(w->name) + ".hot").c_str());
+            if (kv_mode) {
+                const size_t cs = g_chunked->chunk_size(buft_gpu);
+                for (const auto & st : plan.layers[il].stores) {
+                    if (st.w == w) {
+                        ggml_backend_tensor_alloc(plan.window, s.w_hot, (char *) ggml_backend_buffer_get_base(plan.window) + st.base);
+                        s.lend_bytes = st.own*cs;
+                        s.own_bytes  = (st.own + st.kv.size())*cs;
+                    }
+                }
+            }
 
             // tensors are allocated lazily below per-context; collect first
             // (allocation happens after all tensors are created)
             g_stores[w] = s;
-            total_bytes += ggml_nbytes(s.w_hot);
+            total_bytes += kv_mode ? s.own_bytes : ggml_nbytes(s.w_hot);
             (void) slice;
         }
 
@@ -3593,6 +4182,20 @@ void init(const llama_model & model) {
         return;
     }
     ggml_backend_buffer_set_usage(buf_gpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (kv_mode) {
+        ggml_backend_buffer_set_usage(plan.window, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_set_usage(plan.arena,  GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        g_kv_chunks.resize(plan.order.size());
+        for (int il = 0; il < n_layer; ++il) {
+            for (const auto & st : plan.layers[il].stores) {
+                for (size_t i : st.kv) {
+                    g_kv_chunks[i] = {plan.order[i], g_kv.first_cell[plan.order[i]], il, &g_stores.at(st.w)};
+                    g_kv.lent[plan.order[i]] = 1;
+                }
+            }
+        }
+        g_kv_held = g_kv_chunks.size();
+    }
     if (buf_cpu) {
         ggml_backend_buffer_set_usage(buf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     }
@@ -3602,7 +4205,7 @@ void init(const llama_model & model) {
     for (int il = 0; il < n_layer; il++) {
         const llama_layer & l = model.layers[il];
         const int fixed_s = g_hot_set_mode ? (int) g_hot_set[model.hparams.loop_layer(il)].size() :
-            g_variable_placement ? g_placement.layers[il].fixed_slots : g_S;
+            g_variable_placement ? g_placement.layers[il].fixed_slots : kv_mode ? plan.layers[il].n_open : g_S;
 
         std::vector<int32_t> top;
         if (g_hot_set_mode) {
@@ -3632,7 +4235,7 @@ void init(const llama_model & model) {
             }
         }
 
-        const int sentinel = (g_adapt || g_W > 0) ? fixed_s + g_W : (int) top.size();
+        const int sentinel = (g_adapt || g_W > 0) ? fixed_s + g_W : kv_mode ? plan.layers[il].sentinel : (int) top.size();
         std::fill(lut_host.begin(),  lut_host.end(),  (int32_t) sentinel);
         std::fill(mask_host.begin(), mask_host.end(), 1);
         for (int s = 0; s < (int) top.size(); s++) {
@@ -3656,7 +4259,7 @@ void init(const llama_model & model) {
                 zeros.assign(slice, 0);
             }
             if (s.w_hot && s.w_hot->buffer) {
-                for (int slot = (int) top.size(); slot <= sentinel; ++slot) {
+                for (int slot = (int) top.size(); slot <= sentinel && !kv_mode; ++slot) {
                     ggml_backend_tensor_set(s.w_hot, zeros.data(), slice*slot, slice);
                 }
                 for (int sl = 0; sl < (int) top.size(); sl++) {
@@ -3671,8 +4274,9 @@ void init(const llama_model & model) {
         L.il       = il;
         L.n_expert = n_expert;
         L.sentinel = sentinel;
-        L.n_fixed  = fixed_s;
-        L.n_slots  = g_W > 0 ? fixed_s + g_W + 1 : (g_adapt ? fixed_s + 1 : (int) top.size() + 1);
+        L.n_fixed  = kv_mode ? sentinel : fixed_s;
+        L.n_open   = kv_mode ? fixed_s : -1;
+        L.n_slots  = sentinel + 1;
         L.slot_expert.assign(L.n_slots, -1);
         L.dwell.assign(g_W > 0 ? fixed_s : L.n_slots, 0);
         L.lut_host = lut_host;
@@ -3744,7 +4348,31 @@ void init(const llama_model & model) {
                     TIER_LOG("%s: LLAMA_EXPERT_LEND_COMPUTE needs a backend with buffer aliases (CUDA)\n", __func__);
                 }
             }
-            build_partial_lend_regions(slot_size, g_buffer_alias != nullptr);
+            if (kv_mode) {
+                // the stores' own chunks are adjacent in the arena
+                const size_t cs = g_chunked->chunk_size(buft_gpu);
+                const int run = g_lend_run_next++;
+                size_t lent = 0;
+                for (const auto & l : plan.layers) {
+                    for (const auto & st : l.stores) {
+                        if (st.own == 0) {
+                            continue;
+                        }
+                        lend_region r;
+                        r.buf  = plan.arena;
+                        r.base = (char *) ggml_backend_buffer_get_base(plan.arena) + st.first*cs;
+                        r.size = st.own*cs;
+                        r.run  = run;
+                        r.stores.push_back({&g_stores.at(st.w), st.w});
+                        g_lend.push_back(r);
+                        lent += r.size;
+                    }
+                }
+                TIER_LOG("%s: %zu stores lend %.2f MiB to the prefill (slot %.2f MiB)\n",
+                        __func__, g_lend.size(), lent/(1024.0*1024.0), slot_size/(1024.0*1024.0));
+            } else {
+                build_partial_lend_regions(slot_size, g_buffer_alias != nullptr);
+            }
         }
     }
     if (lend_restore_staged_requested() && !g_lend.empty()) {
@@ -3768,8 +4396,8 @@ void init(const llama_model & model) {
         g_replan_trace = false;
     }
     if (g_replan_max > 0 && g_replan_decode_interval > 0) {
-        TIER_LOG("expert_tier: decode replan: up to %d swaps/layer after %d then every %d tokens, graphs <= %d, margins %.5f/%.5f, seed weight %.2f, pages %d\n",
-                g_replan_max, g_replan_min_tokens, g_replan_decode_interval, g_tmax, g_replan_first_margin, g_replan_margin, g_replan_seed_weight, g_replan_pages);
+        TIER_LOG("expert_tier: decode replan: up to %d swaps/layer after %d then every %d tokens, graphs <= %d, margins %.5f/%.5f, payback %.2f, keep %.2f, seed weight %.2f, pages %d\n",
+                g_replan_max, g_replan_min_tokens, g_replan_decode_interval, g_tmax, g_replan_first_margin, g_replan_margin, g_replan_payback, g_replan_keep, g_replan_seed_weight, g_replan_pages);
     } else if (g_replan_max > 0) {
         TIER_LOG("expert_tier: prompt replan: up to %d swaps/layer after prompts of >= %d tokens (graphs of >= %d tokens count), seed weight %.2f, pages %d\n",
                 g_replan_max, g_replan_min_tokens, g_replan_ubatch, g_replan_seed_weight, g_replan_pages);

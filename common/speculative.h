@@ -65,6 +65,11 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // coupled speculative sampling: with smpl the draft tokens are drawn under its settings and probs receives their
+    // distributions, see common_sampler_sample_and_accept_n
+    common_sampler * smpl = nullptr;
+    std::vector<std::vector<llama_token_data>> * probs = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

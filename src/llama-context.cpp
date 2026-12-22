@@ -1118,6 +1118,11 @@ llama_context::~llama_context() {
     }
 #endif
 
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+        llama_expert_tier::release_sched(sched.get());
+    }
+
     // the pager dies with memory, after the backends it would synchronize
     if (kvflash_pager != nullptr) {
         (void) kvflash_pager->synchronize_paging();
@@ -1820,6 +1825,23 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+float * llama_context::get_raw_logits_ith(int32_t i) {
+    if (raw_logits.host) {
+        return get_logits_ith(i);
+    }
+    if (!raw_logits.t) {
+        return nullptr;
+    }
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const int64_t row     = output_resolve_row(i);
+    if (row < raw_logits.row0 || row >= raw_logits.row0 + raw_logits.n) {
+        return nullptr;
+    }
+    float * dst = logits.data + row*n_vocab;
+    ggml_backend_tensor_get(raw_logits.t, dst, (row - raw_logits.row0)*n_vocab*sizeof(float), n_vocab*sizeof(float));
+    return dst;
+}
+
 float * llama_context::get_embeddings() {
     output_reorder();
 
@@ -2413,15 +2435,15 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-// LLAMA_DECODE_TIMING=1: host time of the stages of one-token decode calls, printed every 256 calls.
+// LLAMA_DECODE_TIMING=N: host time of the stages of decode calls with up to N tokens, printed every 256 calls.
 // "outside" is everything between two decode calls (GPU wait, sampling, server).
 namespace {
 struct decode_timing {
     enum stage { OUTSIDE, BATCH_INIT, MEM_UPDATE, MEM_BATCH, UBATCH, PLAN_USE, PLAN_SYNC, PLAN_INPUTS, GRAPH_REUSE, SET_INPUTS, COMPUTE, TAIL, N_STAGES };
 
-    const bool enabled = [] {
+    const int max_tokens = [] {
         const char * env = getenv("LLAMA_DECODE_TIMING");
-        return env != nullptr && atoi(env) != 0;
+        return env != nullptr ? atoi(env) : 0;
     }();
     int64_t t_last        = 0;
     int64_t acc[N_STAGES] = {};
@@ -2441,8 +2463,8 @@ struct decode_timing {
         t_last   = t;
     }
 
-    void begin(bool one_token) {
-        active = enabled && one_token;
+    void begin(int n_tokens) {
+        active = n_tokens <= max_tokens;
         if (!active) {
             t_last = 0;
             return;
@@ -2483,7 +2505,7 @@ decode_timing g_decode_timing;
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     llama_expert_tier::graph_guard tier_graph_guard;
-    llama_expert_tier::begin_ubatch(ubatch.n_tokens);
+    llama_expert_tier::begin_ubatch(ubatch.n_tokens, gtype == LLM_GRAPH_TYPE_DECODER_MTP);
     llama_expert_tier::prompt_replan(sched.get(), ubatch.n_tokens, gtype != LLM_GRAPH_TYPE_DECODER_MTP);
 
     const bool tree_mode = cparams.tree_parent_ids != nullptr;
@@ -2909,7 +2931,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
 
-    g_decode_timing.begin(batch_inp.n_tokens == 1);
+    g_decode_timing.begin(batch_inp.n_tokens);
     struct decode_timing_scope {
         ~decode_timing_scope() { g_decode_timing.end(); }
     } timing_scope;
@@ -3274,7 +3296,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        const bool raw_needed = needs_raw_logits(ubatch, sampling.samplers);
+        // a wide graph may run in memory lent for this graph only, so its rows are copied now
+        static const bool raw_on_demand = [] {
+            const char * e = getenv("LLAMA_BACKEND_SAMPLING_GRAMMAR");
+            return e && atoi(e) != 0;
+        }();
+        const bool raw_eager = raw_on_demand && !raw_needed && ubatch.n_tokens > 16;
+        raw_logits.host = raw_needed || raw_eager;
+        raw_logits.t    = raw_on_demand && !raw_logits.host && n_outputs > 0 ? t_logits : nullptr;
+        raw_logits.row0 = n_outputs_prev;
+        raw_logits.n    = n_outputs;
+        if (logits.data && t_logits && n_outputs > 0 && (raw_needed || raw_eager)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3432,6 +3465,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
                 // remember the swaps and apply them lazily upon logits/embeddings access
                 output_swaps.push_back({ i, j_min });
+                raw_logits.t = nullptr; // the device rows keep the ubatch order
             }
 
             std::fill(output_ids.begin(), output_ids.end(), -1);
@@ -3911,7 +3945,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     res->reset();
 
-    llama_expert_tier::begin_ubatch(ubatch.n_tokens);
+    llama_expert_tier::begin_ubatch(ubatch.n_tokens, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
     auto * gf = model.build_graph(gparams);
 
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -5347,6 +5381,12 @@ float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_sampled_probs_ith(i);
+}
+
+float * llama_get_raw_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_raw_logits_ith(i);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {

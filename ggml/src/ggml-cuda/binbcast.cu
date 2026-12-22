@@ -450,7 +450,8 @@ void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
 }
 
-template <int n_experts_fixed>
+// experts_b: added to the experts first (cold part of a tiered MoE), post: added to the sum (shared expert)
+template <int n_experts_fixed, bool do_b, bool do_post>
 static __global__ void moe_combine_f32_kernel(
         const float * experts,
         const float * weights,
@@ -462,7 +463,10 @@ static __global__ void moe_combine_f32_kernel(
         size_t expert_token_stride,
         size_t weight_expert_stride,
         size_t weight_token_stride,
-        size_t dst_token_stride) {
+        size_t dst_token_stride,
+        const float * experts_b,
+        const float * post,
+        size_t post_token_stride) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int token = blockIdx.y;
     if (token >= n_tokens) {
@@ -483,14 +487,22 @@ static __global__ void moe_combine_f32_kernel(
         return;
     }
 
-    float sum = __fmul_rn(
-            *(const float *) (expert_token + i*sizeof(float)),
-            block_weights[0]);
+    const char * expert_token_b = (const char *) experts_b + (size_t) token*expert_token_stride;
+    const auto load = [&](int expert) {
+        const size_t off = (size_t) expert*expert_stride + i*sizeof(float);
+        const float a = *(const float *) (expert_token + off);
+        if constexpr (do_b) {
+            return __fadd_rn(a, *(const float *) (expert_token_b + off));
+        }
+        return a;
+    };
+    float sum = __fmul_rn(load(0), block_weights[0]);
 #pragma unroll
     for (int expert = 1; expert < expert_count; ++expert) {
-        const float value = *(const float *)
-            (expert_token + (size_t) expert*expert_stride + i*sizeof(float));
-        sum = __fadd_rn(sum, __fmul_rn(value, block_weights[expert]));
+        sum = __fadd_rn(sum, __fmul_rn(load(expert), block_weights[expert]));
+    }
+    if constexpr (do_post) {
+        sum = __fadd_rn(sum, *(const float *) ((const char *) post + (size_t) token*post_token_stride + i*sizeof(float)));
     }
     *(float *) ((char *) dst + (size_t) token*dst_token_stride + i*sizeof(float)) = sum;
 }
@@ -499,7 +511,9 @@ void ggml_cuda_op_moe_combine(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * experts,
         const ggml_tensor * weights,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        const ggml_tensor * experts_b,
+        const ggml_tensor * post) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
@@ -513,8 +527,8 @@ void ggml_cuda_op_moe_combine(
 
     constexpr int threads = 256;
     const dim3 blocks((experts->ne[0] + threads - 1)/threads, experts->ne[2], 1);
-    auto launch = [&](auto experts_fixed) {
-        moe_combine_f32_kernel<decltype(experts_fixed)::value><<<blocks, threads, 0, ctx.stream()>>>(
+    auto launch = [&](auto experts_fixed, auto b_c, auto post_c) {
+        moe_combine_f32_kernel<decltype(experts_fixed)::value, decltype(b_c)::value, decltype(post_c)::value><<<blocks, threads, 0, ctx.stream()>>>(
             (const float *) experts->data,
             (const float *) weights->data,
             (float *) dst->data,
@@ -525,12 +539,25 @@ void ggml_cuda_op_moe_combine(
             experts->nb[2],
             weights->nb[1],
             weights->nb[2],
-            dst->nb[1]);
+            dst->nb[1],
+            experts_b ? (const float *) experts_b->data : nullptr,
+            post ? (const float *) post->data : nullptr,
+            post ? post->nb[1] : 0);
+    };
+    auto launch_n = [&](auto experts_fixed) {
+        if (experts_b && post) {
+            launch(experts_fixed, std::true_type{}, std::true_type{});
+        } else if (experts_b) {
+            launch(experts_fixed, std::true_type{}, std::false_type{});
+        } else {
+            GGML_ASSERT(!post);
+            launch(experts_fixed, std::false_type{}, std::false_type{});
+        }
     };
     if (experts->ne[1] == 8) {
-        launch(std::integral_constant<int, 8>{});
+        launch_n(std::integral_constant<int, 8>{});
     } else {
-        launch(std::integral_constant<int, 0>{});
+        launch_n(std::integral_constant<int, 0>{});
     }
 }
 
