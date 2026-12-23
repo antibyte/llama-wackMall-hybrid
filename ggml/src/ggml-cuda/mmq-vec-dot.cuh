@@ -182,7 +182,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
                 dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
             } else {
-                dB = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                dB = ggml_cuda_ds_to_float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]).x;
             }
 
 #pragma unroll
@@ -260,7 +260,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
                 if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
                     dB[l] =             y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
                 } else {
-                    dB[l] = __low2float(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                    dB[l] = ggml_cuda_ds_to_float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]).x;
                 }
             }
 
@@ -349,7 +349,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float2 dsB = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+            const float2 dsB = ggml_cuda_ds_to_float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -423,7 +423,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
-                dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                dsB[l] = ggml_cuda_ds_to_float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
 
 #pragma unroll
@@ -715,10 +715,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
-            const float dB = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
-            const float sB = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
+            const float dB0 = (k01 < MMQ_TILE_NE_K/2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K]).x : __half22float2(y_ds[j*MMQ_TILE_Y_K]).y;
+            const float sB0 = (k01 >= MMQ_TILE_NE_K * 3/4) ? 0
                                               : (((k01/4)%2) ? __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).y
                                                              : __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]).x);
+            const float factor = ggml_cuda_ds_factor(dB0);
+            const float dB = dB0*factor;
+            const float sB = sB0*factor;
 
             tile_C Cm;
             if (k01 >= MMQ_TILE_NE_K * 3/4) {
@@ -805,12 +808,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         float2 dB[tile_C::ne/2];
+        float2 fB[tile_C::ne/2]; // one factor per scale, it also applies to the sums of the same values
 
 #pragma unroll
         for (int l = 0; l < tile_C::ne/2; ++l) {
             const int j = j0 + tile_C::get_j(l);
 
-            dB[l] = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
+            dB[l]    = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
+            fB[l]    = make_float2(ggml_cuda_ds_factor(dB[l].x), ggml_cuda_ds_factor(dB[l].y));
+            dB[l].x *= fB[l].x;
+            dB[l].y *= fB[l].y;
         }
 
 #pragma unroll
@@ -857,6 +864,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int j = j0 + tile_C::get_j(l);
 
                 sB[l] = __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1)]);
+
+                const float factor = k01 < MMQ_TILE_NE_K/2 ? fB[l].x : fB[l].y;
+                sB[l].x *= factor;
+                sB[l].y *= factor;
             }
 
 #pragma unroll

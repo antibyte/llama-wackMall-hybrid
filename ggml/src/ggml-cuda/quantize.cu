@@ -519,7 +519,7 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
     }
 
-    float sum;
+    float sum = 0.0f;
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         sum = xi.x + xi.y + xi.z + xi.w;
 
@@ -536,7 +536,13 @@ static __global__ void quantize_mmq_q8_1(
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
-    const float d = 1.0f / d_inv;
+    float d = 1.0f / d_inv;
+
+    // All sums of a scale use the largest possible sum, so that they agree on the marker (see ggml_cuda_ds_to_float2).
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4 && vals_per_sum*amax > 65504.0f) {
+        d   *= -1.0f/GGML_CUDA_DS_WIDE;
+        sum *= -1.0f/GGML_CUDA_DS_WIDE;
+    }
 
     // write the block once (normal) or to each of the token's compact rows (scatter)
     const int nwrite = scatter ? n_expert_used : 1;

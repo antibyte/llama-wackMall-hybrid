@@ -4,6 +4,20 @@
 
 #include <cstdint>
 
+// The right side of a product stores a scale and a sum of the inputs as a pair of 16 bit floats.
+// A pair that would overflow is stored divided by this factor. The scale is never negative, so its sign marks such a pair.
+#define GGML_CUDA_DS_WIDE 65536.0f
+
+static __device__ __forceinline__ float ggml_cuda_ds_factor(const float d) {
+    return d < 0.0f ? -GGML_CUDA_DS_WIDE : 1.0f;
+}
+
+static __device__ __forceinline__ float2 ggml_cuda_ds_to_float2(const half2 & ds) {
+    const float2 ret    = __half22float2(ds);
+    const float  factor = ggml_cuda_ds_factor(ret.x);
+    return make_float2(ret.x*factor, ret.y*factor);
+}
+
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
     const uint8_t * x8 = (const uint8_t *) x;
 
@@ -130,7 +144,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
     }
 
-    const float2 ds8f = __half22float2(ds8);
+    const float2 ds8f = ggml_cuda_ds_to_float2(ds8);
 
     // second part effectively subtracts 8 from each quant value
     return d4 * (sumi * ds8f.x - (8*vdr/QI4_0) * ds8f.y);
@@ -156,11 +170,12 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
 
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(__hmul2(dm4, ds8));
-    const float d4d8 = tmp.x;
-    const float m4s8 = tmp.y;
+    const float factor = ggml_cuda_ds_factor(__low2float(ds8));
+    const float d4d8 = tmp.x*factor;
+    const float m4s8 = tmp.y*factor;
 #else
     const float2 dm4f = __half22float2(dm4);
-    const float2 ds8f = __half22float2(ds8);
+    const float2 ds8f = ggml_cuda_ds_to_float2(ds8);
     const float d4d8 = dm4f.x * ds8f.x;
     const float m4s8 = dm4f.y * ds8f.y;
 #endif // FAST_FP16_AVAILABLE
@@ -270,11 +285,12 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_imp
 
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(__hmul2(dm8, ds8));
-    const float d8d8 = tmp.x;
-    const float m8s8 = tmp.y;
+    const float factor = ggml_cuda_ds_factor(__low2float(ds8));
+    const float d8d8 = tmp.x*factor;
+    const float m8s8 = tmp.y*factor;
 #else
     const float2 dm8f = __half22float2(dm8);
-    const float2 ds8f = __half22float2(ds8);
+    const float2 ds8f = ggml_cuda_ds_to_float2(ds8);
     const float d8d8 = dm8f.x * ds8f.x;
     const float m8s8 = dm8f.y * ds8f.y;
 #endif // FAST_FP16_AVAILABLE
@@ -399,6 +415,8 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
     float sumf    = 0.0f;
     float sumf_d8 = 0.0f;
 
+    const float factor = ggml_cuda_ds_factor(d8); // the sums share the marker of their scale
+
 #pragma unroll
     for (int i0 = 0; i0 < QR2_K*VDR_Q2_K_Q8_1_MMQ; i0 += QI8_1) {
         const float2 dm2f0 = __half22float2(dm2[i0/(QI8_1/2) + 0]);
@@ -421,8 +439,8 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
 
         if (i0/QI8_1 < ns8) {
             const float2 s8f = __half22float2(s8[i0/QI8_1]);
-            sumf -= dm2f0.y*s8f.x;
-            sumf -= dm2f1.y*s8f.y;
+            sumf -= dm2f0.y*(s8f.x*factor);
+            sumf -= dm2f1.y*(s8f.y*factor);
         } else {
             int sumi_m0 = 0;
 #pragma unroll
@@ -440,7 +458,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
         }
     }
 
-    return sumf + d8*sumf_d8;
+    return sumf + (d8*factor)*sumf_d8;
 }
 
 // Ints of qs per vec_dot call. Up to four neighbouring ints share their
@@ -556,7 +574,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
             sumi_d = ggml_cuda_dp4a((v[j] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
 
-        const float2 ds8f = __half22float2(ds8[i]);
+        const float2 ds8f = ggml_cuda_ds_to_float2(ds8[i]);
 
         sumf_d += ds8f.x * (sc[i] * sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
@@ -619,7 +637,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
             sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
 
-        const float2 ds8f = __half22float2(ds8[i]);
+        const float2 ds8f = ggml_cuda_ds_to_float2(ds8[i]);
 
         sumf_d += ds8f.x * (sc[i] * sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val

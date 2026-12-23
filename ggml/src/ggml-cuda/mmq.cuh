@@ -49,6 +49,8 @@ struct block_q8_1_mmq {
     // The partial sums are obtained by summing up a subgroup of the contained values (prior to quantization)
     //     and are only needed for performance reasons.
     //
+    // 16 bit scales and sums that would overflow are stored divided by GGML_CUDA_DS_WIDE with a negative scale.
+    //
     // The exact data stored depends on the x data type.
     union {
         float d4[4];    // 1 32 bit scale per 32 values, stored as d0,d1,d2,d3

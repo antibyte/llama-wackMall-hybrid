@@ -1,3 +1,64 @@
+# Die Schalter der letzten Runden bei elf weiteren MoE-Modellen, Zahlenueberlauf in Q4_K und Q5_K behoben, vom 2026-12-23
+
+Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM. Profil Performance mit Turbo, greedy, warmer Dateicache, 6 Prompts x 120 Tokens, Eingabe 4,1k Tokens. "Bisher" ist das jeweilige agollm-Rezept mit seinem Build, "Neu" dieser Stand mit dem fertigen Rezept.
+
+| Modell | Antwort bisher | Antwort neu | Eingabe 4,1k bisher | Eingabe 4,1k neu |
+|---|---:|---:|---:|---:|
+| Sage A1.5 | 33,7 | 47,6 | 440 | 534 |
+| Nex N2.5 | 37,2 | 51,9 | 464 | 496 |
+| Holo4 | 37,2 | 45,2 | 473 | 476 |
+| LFM2.5-24B | 39,6 | 49,6 | 101 | 617 |
+| Flint v1.1 | 39,4 | 48,1 | 115 | 494 |
+| MiniCPM5-15B | 50,0 | 63,5 | 150 | 731 |
+| Mellum 2.1 Instruct | 58,9 | 70,3 | 463 | 476 |
+| Qwen3.6 MACaQ | 37,0 | 44,2 | 343 | 444 |
+| Clover | 32,9 | 37,9 | 348 | 541 |
+| MiniCPM-V 4.7 | 41,2 | 47,3 | 391 | 289 |
+| Qwen3.6 | 41,1 | 46,5 | 55 bis 420 | 521 |
+
+- **Mitlaufende heisse Experten** (`LLAMA_EXPERT_PROMPT_REPLAN`, `LLAMA_EXPERT_DECODE_REPLAN_*`) brauchen `LLAMA_EXPERT_WARM_SLOTS=0`. Mit warmen Plaetzen bleiben sie aus, im Log steht dann nur "needs the static fixed tier".
+- **Verliehener Speicher** (`LLAMA_EXPERT_LEND_PARTIAL`, `_COMPUTE`, `_KV`): ohne `LLAMA_EXPERT_S` waehlt die Automatik bei kurzem Chat bis zu 49 statt 20 bis 24 heisse Experten je Schicht (Sage, Nex, Holo4). `LLAMA_EXPERT_VRAM_RESERVE_MIB=500` reicht, Modelle mit Entwurfsmodell (DFlash, MTP) brauchen 1000, sonst laedt der Entwurf nicht.
+- **Eingaben auf der GPU** (`LLAMA_ARG_CPU_MOE=1`, `GGML_OP_OFFLOAD_MIN_BATCH=64`, `GGML_SCHED_PREFETCH_EXPERTS=3`, Bloecke von 2048) bei MiniCPM5-15B, LFM2.5-24B und Flint.
+- Der Build vom 2026-12-05 hat bei Qwen3.6 nach einigen Unterhaltungen bei 4k Tokens keinen GPU-Speicher mehr und liest dann mit 55 Tokens/s. Hier tritt das nicht auf.
+- Kein Gewinn: Qwen4, Ling 3 flash, Inkling 2 (schon ausgereizt) und Modelle, die ganz auf der GPU liegen (0 bis 4 %). Hy-MT2 waere 39 % schneller, eine von zwei Testuebersetzungen wurde aber schlechter, deshalb unveraendert.
+
+## KVFlash aus: nach langen Texten zwei- bis siebenmal so schnell
+
+KVFlash haelt nur einen Teil des KV-Speichers auf der GPU und liest den Rest aus dem RAM. Das war noetig, solange der KV-Speicher den heissen Experten fest Platz wegnahm. Mit `LLAMA_EXPERT_LEND_KV=1` nutzen die Experten seine freien Zellen, der ganze KV-Speicher passt also wieder auf die GPU. Text mit 60k Tokens, danach die Antwort, Tokens/s:
+
+| Modell, KV | Antwort mit KVFlash | Antwort ohne | Eingabe mit | Eingabe ohne |
+|---|---:|---:|---:|---:|
+| Sage A1.5, f16 | 5,1 | 35,0 | 329 | 363 |
+| Nex N2.5, f16 | 5,2 | 33,7 | 328 | 361 |
+| Qwen3.6, q8_0 | 14,2 | 28,1 | 299 | 335 |
+| Qwen3.6 MACaQ, q8_0 | 14,3 | 28,7 | 280 | 305 |
+| Clover, q8_0 | 12,2 | 26,9 | 306 | 344 |
+| MiniCPM-V 4.7, q4_0, 262k Kontext | 38,9 | 25,1 | 364 | 230 |
+
+- Alle sechs finden im Text drei von drei versteckten Angaben. MiniCPM-V fand mit KVFlash nur eine: Dort lief ein Fenster ueber die letzten 8192 Tokens, der Anfang war weg. Deshalb ist es ohne KVFlash richtig, obwohl langsamer.
+- Die drei Modelle mit Entwurfsmodell nehmen q8_0. Mit f16 bleiben nur 15 statt 24 heisse Experten je Schicht, 4k Tokens lesen sich dann mit 340 statt 522 Tokens/s, und bei MACaQ passt der Rechenpuffer nicht mehr. Kurze Antworten sind gleich schnell (Qwen3.6: 47,4 mit f16, 45,7 mit q8_0, 48,0 mit KVFlash).
+- Sage bleibt bei f16: mit q8_0 27 statt 36 Tokens/s nach 60k Tokens.
+- MiniCPM-V liest in Bloecken von 1536. 2048 braucht bei 262k Kontext einen Rechenpuffer von 1780 MiB, der nicht passt, 1792 waere kaum schneller (304 statt 298) und liesse 44 MiB Luft.
+
+## Zahlenueberlauf: Flint antwortete nach Eingaben auf der GPU mit "////"
+
+Der CUDA-Matrixkernel (MMQ) haelt fuer Q4_0, Q4_1, Q5_1, Q4_K, Q5_K, IQ1_S und Q2_K je 32 Eingabewerte (Q2_K: 16) deren Summe als 16-Bit-Gleitkommazahl. Ueber 65504 wird daraus unendlich und das Ergebnis NaN. Die letzte Schicht von Flint (`blk.46.ffn_down_exps`, Q5_K) bekommt so grosse Eingaben. Q3_K, Q6_K, Q8_0 und die uebrigen Formate speichern keine Summe und sind nicht betroffen, die CPU auch nicht.
+
+Jetzt speichert der Kernel ein Paar aus Skala und Summe, das nicht passt, durch 65536 geteilt und mit negativer Skala. Die Skala ist sonst nie negativ, das Vorzeichen reicht also als Kennzeichen. Alle anderen Eingaben bleiben bitgleich (66 Faelle verglichen, mit und ohne Experten). Die zusaetzliche Abfrage kostet rund 1 % beim Lesen (Sage 474,7 -> 469,2 Tokens/s).
+
+`test-mmq-large-values` (neu) prueft zwoelf Formate mit Werten bis 3 Millionen gegen die exakte Rechnung. Vorher scheiterten 20 von 60 Faellen.
+
+Flint liest damit 4,1k Tokens mit 494 und 57k Tokens mit 279 Tokens/s (bisher 115) und findet dort drei von drei versteckten Angaben.
+
+Der Kernel fuer einzelne Tokens (MMVQ) nutzt dieselbe Summe nur bei Q4_0, Q4_1, Q5_0, Q5_1 und IQ1_S. Dort ist die Grenze noch da. Flint nutzt in den betroffenen Schichten Q4_K und Q5_K.
+
+## Geprueft
+
+- Alle elf Modelle: Werkzeugaufruf und Antwort darauf, Rechnen, Text mit 26k bis 60k Tokens und versteckten Angaben, danach 4k Tokens, kein Speicherfehler. Holo4 zusaetzlich mit einem Bild. Mellum findet zwei von drei Angaben, woertlich dieselbe Antwort wie mit dem alten Rezept. LFM2.5 findet bei 26k Tokens drei von drei, bei 58k keine, dort nennt es stattdessen einen anderen Code aus dem Text.
+- `test-mmq-large-values` und `test-queue-ahead-free` laufen durch, `test-backend-ops` auf CUDA fuer `MUL_MAT` (1181) und `MUL_MAT_ID` (865) ohne Fehler.
+- Neun von 74 Tests scheitern in der Suite. Sechs davon wie bisher (fehlende Modell- und Vokabulardateien, `jinja2`, `test-quantize-fns`), dazu `test-quantize-perf` (Typ ohne CPU-Kernel, bekannt), `test-llama-archs` (Meta-Backend mit qwen3next, mit der alten CUDA-Bibliothek an derselben Stelle) und `test-backend-ops` (nach 400 s nicht fertig, zwei `SET_ROWS` mit Q4_0 knapp ueber der Toleranz, einzeln mit beiden Bibliotheken in Ordnung).
+- Zeigt `DISPLAY` auf eine abgebrochene SSH-Sitzung, bleibt jedes Programm mit Vulkan beim Start stehen. Fuer Tests `env -u DISPLAY` nehmen.
+
 # Bienenelfe 1.1: zurueck auf Q4_K_M, Seitencache je Experte, Eingaben auf der GPU vom 2026-12-22
 
 Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, NVMe an PCIe 3 x4. Profil Performance mit Turbo, 64k Kontext, greedy, KV q8_0. "Bisher" ist `build-main-sm75` mit dem Rezept vom 2026-12-11 (Q3_K_M, 18 GiB RAM-Sperre), "Neu" dieser Stand. Kalt: eigener Server mit leerem Dateicache, 3 Prompts x 160 Tokens. Warm: dieselben Prompts nach einem ersten Prompt.

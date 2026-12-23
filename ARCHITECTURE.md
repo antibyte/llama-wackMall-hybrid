@@ -156,6 +156,13 @@ Three-stage init at context creation:
 `-cmoe` additionally auto-configures batch/ubatch 256, flash attention, KV
 offload, np=1, and threads.
 
+Since 2026-12-23 the recipes of the Qwen3.6 family (Sage, Nex, Holo4, Clover,
+Qwen3.6, MACaQ), MiniCPM-V 4.7, Mellum Instruct, Flint, MiniCPM5-15B and LFM2.5-24B leave
+LLAMA_EXPERT_S unset. The reserve is 500 MiB (1000 MiB with a draft model),
+WARM_SLOTS is 0 so that the prompt and decode replans can run, and the free
+compute and KV memory is lent to the hot stores.
+KVFLASH is off there: with the lent cells the whole KV fits into VRAM.
+
 ## 5. Online adaptation (the cache policy)
 
 Graphs are built once and reused, so the learning hook is not in the graph:
@@ -282,6 +289,11 @@ model.
 - Cold op ptrs tables are read-only during compute; modified only inside the
   post-sync update() window.
 - Predict + probe hooks cross ggml via function pointers; no new op codes.
+
+- The CUDA MMQ right side stores scale and sum as 16 bit floats. A pair that
+  does not fit is stored divided by GGML_CUDA_DS_WIDE with a negative scale.
+  Every kernel that reads such a pair goes through ggml_cuda_ds_to_float2 or
+  ggml_cuda_ds_factor (test-mmq-large-values).
 
 ## 10. Verified benchmarks (v3, 2026-07-29)
 

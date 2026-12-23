@@ -340,6 +340,11 @@ target_link_libraries(test-queue-ahead-free PRIVATE ggml)
 target_compile_features(test-queue-ahead-free PRIVATE cxx_std_17)
 llama_test(test-queue-ahead-free)
 
+add_executable(test-mmq-large-values test-mmq-large-values.cpp)
+target_link_libraries(test-mmq-large-values PRIVATE ggml)
+target_compile_features(test-mmq-large-values PRIVATE cxx_std_17)
+llama_test(test-mmq-large-values)
+
 add_executable(test-moe-iq-repack
     test-moe-iq-repack.cpp
 )
