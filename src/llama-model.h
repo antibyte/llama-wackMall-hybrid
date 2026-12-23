@@ -263,6 +263,7 @@ struct llama_layer {
     struct ggml_tensor * wv        = nullptr;
     struct ggml_tensor * wo        = nullptr;
     struct ggml_tensor * wqkv      = nullptr;
+    struct ggml_tensor * wg        = nullptr; // nemochonk: output gate of the linear attention
     struct ggml_tensor * wq_a      = nullptr;
     struct ggml_tensor * wq_b      = nullptr;
     struct ggml_tensor * wkv_a_mqa = nullptr;
@@ -329,6 +330,8 @@ struct llama_layer {
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
     struct ggml_tensor * ffn_latent_up   = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr; // nemochonk: norm of the shortcut MoE input
+    struct ggml_tensor * ffn_routed_norm  = nullptr; // nemochonk: norm of the routed latent
 
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
@@ -494,6 +497,15 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_scale = nullptr;
     // qwen4exp low-rank hyper-connection mixers (one before the token mixer, one before the MoE);
     // down_inject is the merged [down | inject] weight, used when the separate ones are absent
+    // nemochonk: static stream weights, read [hc], write [hc], mix [hc, hc]
+    struct ggml_tensor * hc_attn_read        = nullptr;
+    struct ggml_tensor * hc_attn_write       = nullptr;
+    struct ggml_tensor * hc_attn_mix         = nullptr;
+    struct ggml_tensor * hc_ffn_read         = nullptr;
+    struct ggml_tensor * hc_ffn_write        = nullptr;
+    struct ggml_tensor * hc_ffn_mix          = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
+
     struct ggml_tensor * hc_attn_norm        = nullptr;
     struct ggml_tensor * hc_attn_down        = nullptr;
     struct ggml_tensor * hc_attn_up          = nullptr;
@@ -550,6 +562,8 @@ struct llama_layer {
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
     struct ggml_tensor * indexer_k_norm_b = nullptr;
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
     struct ggml_tensor * indexer_proj     = nullptr;
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
@@ -687,6 +701,9 @@ struct llama_model {
     struct ggml_tensor * hc_head_norm = nullptr;
     struct ggml_tensor * hc_head_down = nullptr;
     struct ggml_tensor * hc_head_up   = nullptr;
+
+    // nemochonk: stream weights in front of the output norm
+    struct ggml_tensor * hc_head_read = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;

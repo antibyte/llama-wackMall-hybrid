@@ -329,6 +329,13 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_SSM_TIME_STEP_RANK,                hparams.ssm_dt_rank);
     add_kv(LLM_KV_SSM_GROUP_COUNT,                   hparams.ssm_n_group);
     add_kv(LLM_KV_SSM_DT_B_C_RMS,                    hparams.ssm_dt_b_c_rms);
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        add_kv(LLM_KV_SSM_DECAY_MIN,                 hparams.ssm_decay_min);
+        add_kv(LLM_KV_HYPER_CONNECTION_COUNT,        hparams.dsv4_hc_mult);
+        add_kv(LLM_KV_MOE_LATENT_SIZE,               hparams.moe_latent_size);
+        add_kv(LLM_KV_ROUTER_BIAS_SPACE,             "score");
+        add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,    hparams.n_ff_exp_arr, true);
+    }
 
     add_kv(LLM_KV_KDA_HEAD_DIM,                      hparams.n_embd_head_kda);
     add_kv(LLM_KV_KDA_SAFE_GATE,                     hparams.kda_safe_gate);
@@ -414,6 +421,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_norm_b);
     add_tensor(model->output);
     add_tensor(model->output_b);
+    add_tensor(model->hc_head_read);
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_s);
     add_tensor(model->output_in_s);

@@ -1524,6 +1524,8 @@ extern "C" {
     // activation of a ggml_moe_cold node; without this call a merged gate/up
     // tensor (gate == up) means GELU and separate ones SiLU.
     // SITU: beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb) (lb <= 0: plain u).
+    // RELU_SQR: experts without a gate (gate == up, down->ne[0] == up->ne[1]): relu(beta*tanh(u/beta))^2
+    // (beta <= 0: relu(u)^2).
     // gate_up_scale (f32 [n_expert], may be NULL): per-expert scale of the
     // gate and up outputs, applied before the activation (needs ptrs_gate NULL)
     enum ggml_moe_cold_act {
@@ -1531,6 +1533,7 @@ extern "C" {
         GGML_MOE_COLD_ACT_SILU    = 1,
         GGML_MOE_COLD_ACT_GELU    = 2,
         GGML_MOE_COLD_ACT_SITU    = 3,
+        GGML_MOE_COLD_ACT_RELU_SQR = 4,
     };
 
     GGML_API void ggml_moe_cold_set_act(

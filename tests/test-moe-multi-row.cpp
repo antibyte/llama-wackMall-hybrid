@@ -378,6 +378,86 @@ static void test_moe_cold_ref(enum ggml_type up_type, float limit, bool optimize
     ggml_free(ctx);
 }
 
+// experts without a gate (NemoChonk): the cold op against mul_mat_id nodes with the same activation
+static void test_moe_cold_no_gate(int n_tokens, float limit, bool optimized, bool pipeline, enum ggml_type up_type, enum ggml_type down_type) {
+    constexpr int n_embd = 768;
+    constexpr int n_ff = 1024;
+    constexpr int n_expert = 6;
+    constexpr int n_ids = 3;
+    ggml_init_params params = {64*1024*1024, nullptr, false};
+    ggml_context * ctx = ggml_init(params);
+    GGML_ASSERT(ctx != nullptr);
+
+    auto * up   = ggml_new_tensor_3d(ctx, up_type, n_embd, n_ff, n_expert);
+    auto * down = ggml_new_tensor_3d(ctx, down_type, n_ff, n_embd, n_expert);
+    auto * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+    auto * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, n_tokens);
+    auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_expert);
+    fill_moe_weight(up, 2);
+    fill_moe_weight(down, 3);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int i = 0; i < n_embd; ++i) {
+            ((float *) x->data)[t*n_embd + i] = float((i*13 + t*19) % 127 - 63)*0.4f;
+        }
+        for (int k = 0; k < n_ids; ++k) {
+            ((int32_t *) ids->data)[t*n_ids + k] = (t + 2*k) % n_expert;
+        }
+    }
+    for (int e = 0; e < n_expert; ++e) {
+        ((int32_t *) mask->data)[e] = e != 1; // expert 1 is computed elsewhere
+    }
+
+    auto * cold = ggml_moe_cold(ctx, up, up, down, x, ids, mask, nullptr, nullptr, nullptr, nullptr);
+    ggml_moe_cold_set_act(cold, GGML_MOE_COLD_ACT_RELU_SQR, limit, 0.0f, nullptr);
+
+    auto * u = ggml_mul_mat_id(ctx, up, x, ids);
+    auto * a = u;
+    if (limit > 0.0f) {
+        a = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f/limit)), limit);
+    }
+    a = ggml_sqr(ctx, ggml_relu(ctx, a));
+    auto * ref = ggml_mul_mat_id(ctx, down, a, ids);
+
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, cold);
+    ggml_build_forward_expand(graph, ref);
+    ggml_cpu_moe_set_reuse_rows(optimized);
+    ggml_cpu_moe_set_multi_row(optimized);
+    ggml_cpu_moe_set_fused_gate_up(optimized);
+    ggml_cpu_moe_set_parallel_activation(optimized);
+    ggml_cpu_moe_set_expert_pipeline(pipeline);
+    auto plan = ggml_graph_plan(graph, 4, nullptr);
+    std::vector<uint8_t> work(plan.work_size + 64);
+    plan.work_data = (uint8_t *) ((uintptr_t(work.data()) + 63) & ~uintptr_t(63));
+    GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+
+    float peak = 0.0f;
+    for (int64_t i = 0; i < ggml_nelements(u); ++i) {
+        peak = std::max(peak, ((const float *) u->data)[i]);
+    }
+    double err2 = 0.0, ref2 = 0.0;
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int k = 0; k < n_ids; ++k) {
+            const bool hot = ((int32_t *) ids->data)[t*n_ids + k] == 1;
+            const auto * c = (const float *) ((const char *) cold->data + t*cold->nb[2] + k*cold->nb[1]);
+            const auto * r = (const float *) ((const char *) ref->data + t*ref->nb[2] + k*ref->nb[1]);
+            for (int o = 0; o < n_embd; ++o) {
+                const double want = hot ? 0.0 : r[o];
+                err2 += (c[o] - want)*(c[o] - want);
+                ref2 += want*want;
+            }
+        }
+    }
+    const double rel = std::sqrt(err2/std::max(ref2, 1e-30));
+    if (!(rel < 2e-3) || ref2 == 0.0 || peak <= 0.0f) {
+        GGML_ABORT("MOE_COLD without a gate: tokens=%d limit=%g optimized=%d pipeline=%d up=%s down=%s rel=%g peak=%g",
+                n_tokens, limit, optimized, pipeline, ggml_type_name(up_type), ggml_type_name(down_type), rel, peak);
+    }
+    ggml_cpu_moe_set_parallel_activation(false);
+    ggml_cpu_moe_set_expert_pipeline(false);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_cpu_init();
     if (ggml_cpu_has_avx2()) {
@@ -404,6 +484,15 @@ int main() {
         for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
             for (int n_tokens : {1, 2, 9}) {
                 test_moe_cold(n_tokens, 0, optimized, GGML_TYPE_Q6_K, 0, type);
+            }
+        }
+        for (bool pipeline : {false, true}) {
+            for (int n_tokens : {1, 2, 9}) {
+                for (float limit : {0.0f, 16.0f}) {
+                    test_moe_cold_no_gate(n_tokens, limit, optimized, pipeline, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4);
+                    test_moe_cold_no_gate(n_tokens, limit, optimized, pipeline, GGML_TYPE_MXFP4, GGML_TYPE_Q6_K);
+                    test_moe_cold_no_gate(n_tokens, limit, optimized, pipeline, GGML_TYPE_Q4_K,  GGML_TYPE_Q4_K);
+                }
             }
         }
         test_moe_cold_ref(GGML_TYPE_Q4_K, 0.0f, optimized);

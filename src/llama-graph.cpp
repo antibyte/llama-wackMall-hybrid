@@ -1896,6 +1896,14 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+// limit > 0: relu(limit*tanh(x/limit)), else relu(x)
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0.0f) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -2033,7 +2041,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -2350,7 +2358,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // expert tiering: fused cold path; when active, the build_lora_mm_id calls
     // below compute only the hot slots and the cold op (created after the down
     // matmul so the CPU split overlaps GPU hot work) covers the cold ones
-    ggml_tensor * gw = gate_exps ? gate_exps : gate_up_exps;
+    // experts without a gate (RELU_SQR) pass their up tensor as both
+    const bool no_gate = !gate_exps && !gate_up_exps && type_op == LLM_FFN_RELU_SQR;
+    ggml_tensor * gw = gate_exps ? gate_exps : no_gate ? up_exps : gate_up_exps;
     ggml_tensor * uw = up_exps   ? up_exps   : gate_up_exps;
     // the cold op applies SITU and a merged gate_up tensor's per-expert scale itself
     const bool gate_up_scaled = gate_up_exps && up_exps_s && !gate_exps_s;
@@ -2361,9 +2371,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         !(cold_swiglu_limit > 1e-6f && arch == LLM_ARCH_DEEPSEEK4) &&
         !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
         (!up_exps_s || gate_up_scaled) && !gate_exps_s &&
-        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || (type_op == LLM_FFN_SITU && gate_up_exps)) &&
+        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU || (type_op == LLM_FFN_SITU && gate_up_exps) || no_gate) &&
         arch != LLM_ARCH_STEP35;
-    const int     cold_act      = type_op == LLM_FFN_SITU ? (int) GGML_MOE_COLD_ACT_SITU : 0;
+    const int     cold_act      = no_gate ? (int) GGML_MOE_COLD_ACT_RELU_SQR : type_op == LLM_FFN_SITU ? (int) GGML_MOE_COLD_ACT_SITU : 0;
+    const float   cold_beta     = no_gate ? hparams.relu_clamp : hparams.situ_beta;
     ggml_tensor * cold_gu_scale = gate_up_scaled ? up_exps_s : nullptr;
     const bool moe_cold = llama_expert_tier::begin_moe_cold(cold_ok,
             gw, uw, down_exps, selected_experts);
@@ -2379,7 +2390,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // copy is the first point that joins the CPU result.
     if (moe_cold && llama_expert_tier::cold_first_enabled()) {
         cold = llama_expert_tier::end_moe_cold(ctx0, gw, uw, down_exps, x_in, selected_experts,
-                cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
+                cold_act, cold_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
         if (cold) {
             if (page_prefetch) {
                 ggml_build_forward_expand(gf, page_prefetch);
@@ -2544,7 +2555,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // TODO: add support for gated squared relu
                 GGML_ABORT("fatal error: gated squared relu not implemented");
             } else {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cur = ggml_sqr(ctx0, cur);
                 cb(cur, "ffn_moe_relu_sqr", il);
             } break;
@@ -2562,7 +2573,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (moe_cold) {
         if (!cold) {
             cold = llama_expert_tier::end_moe_cold(ctx0, gw, uw, down_exps, x_in, selected_experts,
-                    cold_act, hparams.situ_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
+                    cold_act, cold_beta, hparams.situ_linear_beta, cold_gu_scale, cold_swiglu_limit);
             if (cold && page_prefetch) {
                 // hot branch, then the read-ahead: the cold op follows directly,
                 // so both CPU ops land in one split

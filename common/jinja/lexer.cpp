@@ -6,6 +6,7 @@
 #include <charconv>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -271,6 +272,12 @@ lexer_result lexer::tokenize(const std::string & source) {
             token::type last_token_type = tokens.empty() ? token::eof : tokens.back().t;
             if (last_token_type == token::text || last_token_type == token::eof) {
                 throw lexer_exception(std::string("unexpected character: ") + ch, source, pos);
+            }
+            // a keyword is no operand: x if y else -1, a and -b
+            static const std::set<std::string> keywords = { "and", "elif", "else", "if", "in", "is", "not", "or" };
+            const bool is_member = tokens.size() > 1 && tokens[tokens.size() - 2].t == token::dot;
+            if (last_token_type == token::identifier && !is_member && keywords.count(tokens.back().value)) {
+                last_token_type = token::unary_operator;
             }
             switch (last_token_type) {
                 case token::identifier:

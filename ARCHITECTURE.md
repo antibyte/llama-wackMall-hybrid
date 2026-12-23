@@ -290,6 +290,10 @@ model.
   post-sync update() window.
 - Predict + probe hooks cross ggml via function pointers; no new op codes.
 
+- Experts without a gate matrix (LLM_FFN_RELU_SQR, NemoChonk) hand their up
+  tensor to the cold op in both places and set GGML_MOE_COLD_ACT_RELU_SQR. The
+  op then computes the up product once.
+
 - The CUDA MMQ right side stores scale and sum as 16 bit floats. A pair that
   does not fit is stored divided by GGML_CUDA_DS_WIDE with a negative scale.
   Every kernel that reads such a pair goes through ggml_cuda_ds_to_float2 or

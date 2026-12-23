@@ -1047,6 +1047,120 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// tekken with digit runs in right-aligned groups of three. The std::regex form of tekken only knows ASCII case
+// (it splits "GR\u00d6SSE"), this one follows the original expression:
+//   P?U*W+ | P?U+W* | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+//   with P = [^\r\n\p{L}\p{N}], U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}], W = [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+static std::vector<size_t> unicode_regex_split_custom_tekken_num3(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        assert(end <= cpts.size());
+
+        const auto flags = [&](size_t i) { return unicode_cpt_flags_from_cpt(cpts[i]); };
+        const auto is_nl = [&](size_t i) { return cpts[i] == '\r' || cpts[i] == '\n'; };
+        // sharp s has no upper case form, so the case tables do not list it
+        const auto is_lower = [&](size_t i) { return flags(i).is_lowercase || cpts[i] == 0x00DF; };
+        const auto is_u = [&](size_t i) { const auto f = flags(i); return f.is_accent_mark || (f.is_letter && !is_lower(i)); };
+        const auto is_w = [&](size_t i) { const auto f = flags(i); return f.is_accent_mark || (f.is_letter && !f.is_uppercase); };
+        const auto is_other = [&](size_t i) { const auto f = flags(i); return !f.is_whitespace && !f.is_letter && !f.is_number; };
+
+        // the end of U*W+ (need_w) or U+W* from i, i when there is no match
+        const auto match_word = [&](size_t i, bool need_w) {
+            size_t u = i;
+            while (u < end && is_u(u)) {
+                u++;
+            }
+            if (!need_w && u == i) {
+                return i;
+            }
+            size_t k = u;
+            if (need_w) {
+                // give back upper case until a W follows
+                while (!(k < end && is_w(k))) {
+                    if (k == i) {
+                        return i;
+                    }
+                    k--;
+                }
+            }
+            while (k < end && is_w(k)) {
+                k++;
+            }
+            return k;
+        };
+
+        size_t pos = start;
+        while (pos < end) {
+            const auto   f    = flags(pos);
+            size_t       next = pos;
+
+            const bool prefix = !is_nl(pos) && !f.is_letter && !f.is_number && pos + 1 < end;
+            for (bool need_w : { true, false }) {
+                if (next == pos && prefix) {
+                    const size_t e = match_word(pos + 1, need_w);
+                    next = e > pos + 1 ? e : pos;
+                }
+                if (next == pos) {
+                    next = match_word(pos, need_w);
+                }
+            }
+
+            if (next == pos && f.is_number) {
+                size_t e = pos;
+                while (e < end && flags(e).is_number) {
+                    e++;
+                }
+                const size_t r = (e - pos) % 3;
+                next = pos + (r ? r : 3);
+            }
+
+            if (next == pos) {
+                size_t e = pos + (cpts[pos] == ' ' ? 1 : 0);
+                const size_t e0 = e;
+                while (e < end && is_other(e)) {
+                    e++;
+                }
+                if (e > e0) {
+                    while (e < end && (is_nl(e) || cpts[e] == '/')) {
+                        e++;
+                    }
+                    next = e;
+                }
+            }
+
+            if (next == pos) {
+                size_t e  = pos;
+                size_t nl = pos; // behind the last line break of the run
+                while (e < end && flags(e).is_whitespace) {
+                    e++;
+                    if (is_nl(e - 1)) {
+                        nl = e;
+                    }
+                }
+                if (nl > pos) {
+                    next = nl;
+                } else if (e < end && e > pos + 1) {
+                    next = e - 1;
+                } else {
+                    next = std::max(e, pos + 1);
+                }
+            }
+
+            bpe_offsets.push_back(next - pos);
+            pos = next;
+        }
+        start = end;
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1065,6 +1179,8 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
+    } else if (regex_expr == "\\p{Tekken_num3}") {
+        bpe_offsets = unicode_regex_split_custom_tekken_num3(text, offsets);
     } else if (regex_expr == "\\p{AFMoE_digits}") {
         // AFMOE digit pattern - use custom implementation for proper splitting
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);

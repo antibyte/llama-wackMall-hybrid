@@ -1,3 +1,26 @@
+# NemoChonk-Nano-95B (Mistral 5 Nano Preview): neue Architektur, vom 2026-12-23
+
+Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, Profil Performance. Datei: unsloth UD-Q3_K_XL, 46,5 GiB, groesser als der RAM. 95B Parameter, 6,7B aktiv: 32 Delta-Net-Schichten mit drei Householder-Schritten je Token, 8 Schichten mit Sparse Attention, 28 latente MoE-Schichten (512 Experten, 10 aktiv, ohne Gate-Matrix). Nur Text, kein MTP.
+
+| Pruefung | Ergebnis |
+|---|---|
+| Gegen das originale llama.cpp, 3 x 512 Tokens | PPL 13,80 gegen 13,78, KLD 0,0053, gleiche erste Wahl 96,9 % |
+| Gegen das originale llama.cpp, 4096 Tokens (Sparse Attention aktiv) | PPL 4,64 gegen 4,66, KLD 0,0036, gleiche erste Wahl 97,2 % |
+| Tokenizer `tekken-num3` gegen tiktoken, 330k Tokens | gleich |
+| Deutsche Aufgaben, Werkzeug-Szenarien, 3 Fakten in 25,5k Tokens | 8/8, 18/18, 3/3 (je ein Lauf) |
+| Antwort (16 heisse Experten je Schicht) | 18 bis 23 Tokens/s, 18 bis 20 nach 26k Tokens |
+| Eingabe | 63 Tokens/s bei 4k, 68 bei 26k Tokens |
+
+- **Experten ohne Gate** laufen im vorhandenen Weg fuer kalte Experten: `GGML_MOE_COLD_ACT_RELU_SQR`, die Up-Matrix steht auch an der Stelle der Gate-Matrix.
+- **`LLAMA_NEMOCHONK_SPARSE_QCHUNK=N`** (Standard 0 = aus): Bewertung, Top-K, Maske und Attention je N Anfragen, wie `LLAMA_KOLIBRI1_SPARSE_QCHUNK`.
+- **`LLAMA_NEMOCHONK_GDP_CHUNK=N`** (Standard 0 = aus): die Delta-Net-Schichten rechnen einen Eingabeblock in Stuecken von N Tokens und geben beide Zustaende weiter. Beide mit 256: groessere Bloecke passen neben den Platz fuer einen Experten-Tensor, KLD unveraendert.
+- **`LLAMA_EXPERT_VRAM_RESERVE_MIB=425` mit Bloecken von 1792:** mit 250 und 2048 waren es 18 heisse Experten und 76 Tokens/s Eingabe, es blieben aber nur 60 MiB frei. Der Server brach im Betrieb bei der zweiten Anfrage mit vollem GPU-Speicher ab. Jetzt bleiben mindestens 135 MiB frei.
+- **Grenze bei der Eingabe:** ein Experten-Tensor ist 816 MiB gross. Es passt nur ein Platz zum Vorladen, die GPU wartet auf die SSD.
+- **64k Kontext** startet mit Bloecken von 1536 und antwortet gleich schnell, die Bloecke werden im Betrieb aber halbiert (44 Tokens/s). Beide Schalter auf 64 aendern daran nichts.
+- **JSON-Ausgabe mit Werkzeugen in der Anfrage:** der Mistral-3-Weg in `common/chat.cpp` baute dafuer eine leere Grammatik, der Server antwortete mit 400. Die Grammatik des Antwortformats beginnt jetzt sofort.
+- **Jinja:** `x if y else -1` war fuer den Lexer eine Subtraktion, die Vorlage des Modells liess sich nicht laden.
+- `llama-perplexity` braucht hier 1 MiB GPU-Speicher je Token fuer die Ausgabewerte (Vokabular 262144). Das ist kein Bedarf des Servers.
+
 # Die Schalter der letzten Runden bei elf weiteren MoE-Modellen, Zahlenueberlauf in Q4_K und Q5_K behoben, vom 2026-12-23
 
 Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM. Profil Performance mit Turbo, greedy, warmer Dateicache, 6 Prompts x 120 Tokens, Eingabe 4,1k Tokens. "Bisher" ist das jeweilige agollm-Rezept mit seinem Build, "Neu" dieser Stand mit dem fertigen Rezept.

@@ -2638,10 +2638,57 @@ static void ggml_moe_activate_range(
     }
 }
 
+// out = relu(limit*tanh(x/limit))^2, or relu(x)^2 without a limit
+static void ggml_moe_relu_sqr_range(float * x, int64_t begin, int64_t end, float limit) {
+    int64_t i = begin;
+    const float inv = limit > 0.0f ? 1.0f/limit : 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 zero = _mm256_setzero_ps();
+    if (limit > 0.0f) {
+        const __m256 vinv = _mm256_set1_ps(inv);
+        const __m256 vlim = _mm256_set1_ps(limit);
+        const __m256 one  = _mm256_set1_ps(1.0f);
+        const __m256 two  = _mm256_set1_ps(2.0f);
+        const __m256 tiny = _mm256_set1_ps(0.1f);
+        for (; i + 8 <= end; i += 8) {
+            const __m256 y = _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), vinv), zero);
+            if (_mm256_testz_ps(_mm256_cmp_ps(y, zero, _CMP_GT_OQ), _mm256_cmp_ps(y, zero, _CMP_GT_OQ))) {
+                _mm256_storeu_ps(x + i, zero);
+                continue;
+            }
+            // tanh(y) = 1 - 2/(exp(2y) + 1), and y - y^3/3 + 2*y^5/15 where that form loses digits
+            const __m256 e  = ggml_v_expf(_mm256_mul_ps(two, y));
+            const __m256 t1 = _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(e, one)));
+            const __m256 y2 = _mm256_mul_ps(y, y);
+            const __m256 c  = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_set1_ps(2.0f/15.0f), y2, _mm256_set1_ps(-1.0f/3.0f)), y2, one);
+            const __m256 t2 = _mm256_mul_ps(y, c);
+            const __m256 r  = _mm256_mul_ps(vlim, _mm256_blendv_ps(t1, t2, _mm256_cmp_ps(y, tiny, _CMP_LT_OQ)));
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(r, r));
+        }
+    } else {
+        for (; i + 8 <= end; i += 8) {
+            const __m256 r = _mm256_max_ps(_mm256_loadu_ps(x + i), zero);
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(r, r));
+        }
+    }
+#endif
+    for (; i < end; i++) {
+        float r = x[i] > 0.0f ? x[i] : 0.0f;
+        if (limit > 0.0f) {
+            r = limit*tanhf(r*inv);
+        }
+        x[i] = r*r;
+    }
+}
+
 // act: enum ggml_moe_cold_act with DEFAULT resolved; scale (1.0f: none) multiplies gate and up first;
 // limit > 0 (SiLU only): up clamped to [-limit, limit], silu(gate) to at most limit
 static void ggml_moe_activate_range_act(
         float * gate, float * up, int64_t begin, int64_t end, int act, float beta, float lb, float scale, float limit) {
+    if (act == GGML_MOE_COLD_ACT_RELU_SQR) {
+        ggml_moe_relu_sqr_range(gate, begin, end, beta);
+        return;
+    }
     if (scale != 1.0f) {
         for (int64_t i = begin; i < end; i++) {
             gate[i] *= scale;
@@ -2745,7 +2792,9 @@ static void ggml_compute_forward_moe_cold(
     GGML_ASSERT(x->ne[1] == 1 && x->nb[0] == sizeof(float));
 
     const int64_t ne_embd  = x->ne[0];
-    const int64_t n_ff     = (w_gate == w_up) ? (w_gate->ne[1] / 2) : w_gate->ne[1];
+    const int64_t n_ff     = w_down->ne[0];
+    // experts without a gate: gate_out holds the only product, up_out stays unused
+    const bool    no_gate  = w_gate == w_up && n_ff == w_gate->ne[1];
     const int64_t n_tokens = x->ne[2];
     const int64_t n_out    = w_down->ne[1];
     const int n_ids = ids->ne[0];
@@ -2810,7 +2859,7 @@ static void ggml_compute_forward_moe_cold(
     const bool reuse_rows = ggml_cpu_moe_get_reuse_rows() || multi_row;
     const bool multi_gate_up = multi_row && ggml_cpu_moe_multi_row_type(type_g) && ggml_cpu_moe_multi_row_type(type_u);
     const bool multi_down = multi_row && ggml_cpu_moe_multi_row_type(type_d);
-    const bool fused_gate_up = ggml_cpu_moe_get_fused_gate_up() &&
+    const bool fused_gate_up = ggml_cpu_moe_get_fused_gate_up() && !no_gate &&
             type_g == GGML_TYPE_Q4_K && type_u == GGML_TYPE_Q4_K && ggml_cpu_has_avx2();
     const bool verify_transient = atomic_load_explicit(&g_moe_transient_gate_up_verify, memory_order_acquire);
     const bool read_spread = ggml_expert_readahead_enabled() && ggml_expert_read_spread() &&
@@ -2974,7 +3023,7 @@ static void ggml_compute_forward_moe_cold(
                 continue;
             }
             const char * wg = (const char *) w_gate->data + cur_a*w_gate->nb[2];
-            const char * wu = (w_gate == w_up) ? (wg + n_ff*w_gate->nb[1]) : ((const char *) w_up->data + cur_a*w_up->nb[2]);
+            const char * wu = no_gate ? wg : (w_gate == w_up) ? (wg + n_ff*w_gate->nb[1]) : ((const char *) w_up->data + cur_a*w_up->nb[2]);
 
             const int64_t nr0 = n_ff;
             const int64_t nr1 = cne1;
@@ -3034,11 +3083,15 @@ static void ggml_compute_forward_moe_cold(
                                 float ures[4];
                                 vec_dot_g(ne_embd, gres, sizeof(float),
                                         wg + i*w_gate->nb[1], 0, xcol, q_embd, run);
-                                vec_dot_u(ne_embd, ures, sizeof(float),
-                                        wu + i*w_up->nb[1], 0, xcol_u, q_embd_u, run);
+                                if (!no_gate) {
+                                    vec_dot_u(ne_embd, ures, sizeof(float),
+                                            wu + i*w_up->nb[1], 0, xcol_u, q_embd_u, run);
+                                }
                                 for (int r = 0; r < run; ++r) {
                                     gate_out[(col0[cur_a] + c + r)*n_ff + i] = gres[r];
-                                    up_out[(col0[cur_a] + c + r)*n_ff + i] = ures[r];
+                                    if (!no_gate) {
+                                        up_out[(col0[cur_a] + c + r)*n_ff + i] = ures[r];
+                                    }
                                 }
                             } else {
                                 float * gout = gate_out + (col0[cur_a] + c)*n_ff;
@@ -3048,7 +3101,9 @@ static void ggml_compute_forward_moe_cold(
                                             wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                                 } else {
                                     vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                                    vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
+                                    if (!no_gate) {
+                                        vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
+                                    }
                                 }
                             }
                             c += run;
@@ -3072,7 +3127,9 @@ static void ggml_compute_forward_moe_cold(
                                         wg + i*w_gate->nb[1], wu + i*w_up->nb[1], xcol);
                             } else {
                                 vec_dot_g(ne_embd, &gout[i], 0, wg + i*w_gate->nb[1], 0, xcol, 0, 1);
-                                vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
+                                if (!no_gate) {
+                                    vec_dot_u(ne_embd, &uout[i], 0, wu + i*w_up->nb[1], 0, xcol_u, 0, 1);
+                                }
                             }
                         }
                     }

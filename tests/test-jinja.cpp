@@ -377,6 +377,12 @@ static void test_expressions(testing & t) {
         "Bob"
     );
 
+    test_template(t, "unary minus after a keyword",
+        "{{ 5 if x else -1 }},{{ -2 if not x else -3 }},{{ x or -4 }},{{ y - 1 }},{{ o.in - 1 }}",
+        {{"x", 0}, {"y", 3}, {"o", {{"in", 4}}}},
+        "-1,-2,-4,2,3"
+    );
+
     test_template(t, "negative float (not dot notation)",
         "{{ -1.0 }}",
         json::object(),

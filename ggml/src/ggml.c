@@ -3448,7 +3448,8 @@ struct ggml_tensor * ggml_moe_cold(
     GGML_ASSERT(ids->ne[1] == x->ne[2]);
     GGML_ASSERT(gate->ne[0] == x->ne[0] && up->ne[0] == x->ne[0]);
     GGML_ASSERT(gate->ne[1] == up->ne[1]);
-    GGML_ASSERT(down->ne[0] == (gate == up ? gate->ne[1] / 2 : gate->ne[1]));
+    // gate == up: a merged [2*n_ff] tensor, or experts without a gate (RELU_SQR)
+    GGML_ASSERT(down->ne[0] == gate->ne[1] || (gate == up && down->ne[0] == gate->ne[1] / 2));
     GGML_ASSERT(gate->ne[2] == up->ne[2] && up->ne[2] == down->ne[2]);
     GGML_ASSERT(ids->ne[0] % x->ne[1] == 0);
     GGML_ASSERT(cold_mask->type == GGML_TYPE_I32);
@@ -3495,8 +3496,9 @@ void ggml_moe_cold_set_act(
         float                 linear_beta,
         struct ggml_tensor  * gate_up_scale) {
     GGML_ASSERT(cold->op == GGML_OP_MOE_COLD);
-    GGML_ASSERT(act >= GGML_MOE_COLD_ACT_DEFAULT && act <= GGML_MOE_COLD_ACT_SITU);
+    GGML_ASSERT(act >= GGML_MOE_COLD_ACT_DEFAULT && act <= GGML_MOE_COLD_ACT_RELU_SQR);
     GGML_ASSERT(act != GGML_MOE_COLD_ACT_SITU || beta > 0.0f);
+    GGML_ASSERT((act == GGML_MOE_COLD_ACT_RELU_SQR) == (cold->src[0] == cold->src[1] && cold->src[2]->ne[0] == cold->src[1]->ne[1]));
     // op_params[0] belongs to the caller (the expert tier stores the layer there)
     cold->op_params[1] = (int32_t) act;
     memcpy(&cold->op_params[2], &beta,        sizeof(float));

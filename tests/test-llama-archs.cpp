@@ -29,8 +29,8 @@ static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     double mse_a_0 = 0.0;
 
     for (size_t i = 0; i < a.size(); i++) {
-        float a_i = a[i];
-        float b_i = b[i];
+        const double a_i = a[i]; // the squares of tiny logits underflow in single precision
+        const double b_i = b[i];
 
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
@@ -111,6 +111,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_ff   = 192;
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
+    } else if (arch == LLM_ARCH_NEMOCHONK) {
+        n_layer = 4; // delta-net + dense, sparse attention + MoE, delta-net + MoE, delta-net alone
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
     }
@@ -245,6 +247,19 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,    std::vector<uint32_t>({0, 1, 0, 0}));
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,        std::vector<uint32_t>({n_ff, 0, 0, 0}));
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>({0, n_ff, n_ff, 0}));
+        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(8));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(3));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,       3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,        true);
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,            n_embd/2);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,             n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,          "score");
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -382,6 +397,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_FLINT:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_NEMOCHONK:
             return true;
         default:
             return false;
