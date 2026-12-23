@@ -1,5 +1,6 @@
 // ggml_backend_sched_set_weight_reader: a MUL_MAT_ID with weights in host memory gives the same result whether the
-// scheduler copies the weights itself, a reader uploads all experts, or a reader uploads only the selected ones
+// scheduler copies the weights itself, a reader uploads all experts, or a reader uploads only the selected ones.
+// Quantized rows that end inside the padded width of the device kernels must not pick up old data of a lent slot.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -113,6 +114,90 @@ static std::vector<float> run(ggml_backend_t gpu, ggml_backend_t cpu, reader_sta
     return res;
 }
 
+// a lent region full of 0xff that goes on behind the slot: the half floats behind the weight are NaN
+struct slot_lender {
+    ggml_backend_buffer_t buffer[4] = {};
+    ggml_backend_buffer_type_t buft;
+    int n_get = 0;
+};
+
+static bool slot_get(void * user, int slot, size_t size, ggml_backend_buffer_t * buffer, void ** base) {
+    auto & s = *(slot_lender *) user;
+    GGML_ASSERT(slot < 4 && !s.buffer[slot]);
+    s.buffer[slot] = ggml_backend_buft_alloc_buffer(s.buft, size + 4096);
+    ggml_backend_buffer_clear(s.buffer[slot], 0xff);
+    *buffer = s.buffer[slot];
+    *base   = ggml_backend_buffer_get_base(s.buffer[slot]);
+    s.n_get++;
+    return true;
+}
+
+static void slot_put(void * user, int slot, bool /*written*/) {
+    auto & s = *(slot_lender *) user;
+    ggml_backend_buffer_free(s.buffer[slot]);
+    s.buffer[slot] = nullptr;
+}
+
+static std::vector<float> run_padding(ggml_type type, int64_t width, ggml_backend_t gpu, ggml_backend_t cpu, bool host) {
+    ggml_init_params params = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(params);
+    ggml_context * ctx   = ggml_init(params);
+
+    ggml_tensor * w = ggml_new_tensor_3d(ctx_w, type, width, n_out, n_expert);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
+    ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> data(ggml_nelements(w));
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = std::sin(0.37f*(float) i);
+    }
+    std::vector<char> q(ggml_nbytes(w));
+    ggml_quantize_chunk(type, data.data(), q.data(), 0, n_out*n_expert, width, nullptr);
+    ggml_backend_tensor_set(w, q.data(), 0, q.size());
+
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, n_tokens);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_set_input(x);
+    ggml_set_input(ids);
+    ggml_tensor * out = ggml_mul_mat_id(ctx, w, ggml_scale(ctx, x, 2.0f), ids);
+    ggml_set_output(out);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    slot_lender lender;
+    lender.buft = ggml_backend_get_default_buffer_type(gpu);
+    ggml_backend_t backends[] = { gpu, cpu };
+    ggml_backend_sched_t sched = host ?
+        ggml_backend_sched_new(backends + 1, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, false) :
+        ggml_backend_sched_new(backends,     nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    if (!host) {
+        ggml_backend_sched_set_prefetch_provider(sched, slot_get, slot_put, &lender);
+    }
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+
+    std::vector<float>   vx(ggml_nelements(x));
+    std::vector<int32_t> vi(ggml_nelements(ids));
+    for (size_t i = 0; i < vx.size(); i++) {
+        vx[i] = std::cos(0.11f*(float) i);
+    }
+    for (int64_t t = 0; t < n_tokens; t++) {
+        vi[2*t + 0] = (int32_t) (t % (n_expert - 1));
+        vi[2*t + 1] = n_expert - 1; // nothing but padding behind the last one
+    }
+    ggml_backend_tensor_set(x, vx.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(ids, vi.data(), 0, ggml_nbytes(ids));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> res(ggml_nelements(out));
+    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+
+    ggml_backend_sched_free(sched);
+    GGML_ASSERT(host || lender.n_get > 0);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    ggml_free(ctx_w);
+    return res;
+}
+
 int main() {
 #ifdef _WIN32
     _putenv_s("GGML_SCHED_PREFETCH_EXPERTS", "2");
@@ -149,7 +234,27 @@ int main() {
         printf("%s: mode %d ok\n", ggml_backend_dev_name(dev), (int) mode);
     }
 
+    int n_fail = 0;
+    for (const ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K }) {
+        for (const int64_t width : { 320, 512, 768 }) { // the matrix kernels read blocks of 256
+            if (width % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            const std::vector<float> ref = run_padding(type, width, gpu, cpu, true);
+            const std::vector<float> got = run_padding(type, width, gpu, cpu, false);
+            double err = 0.0, sum = 0.0;
+            for (size_t i = 0; i < ref.size(); i++) {
+                err += (double) (got[i] - ref[i])*(got[i] - ref[i]);
+                sum += (double) ref[i]*ref[i];
+            }
+            const bool ok = err/sum < 1e-2; // false for NaN
+            printf("%s: %s, width %d in a lent slot %s (NMSE %.2e)\n", ggml_backend_dev_name(dev), ggml_type_name(type), (int) width,
+                    ok ? "ok" : "FAILED", err/sum);
+            n_fail += !ok;
+        }
+    }
+
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);
-    return 0;
+    return n_fail > 0;
 }

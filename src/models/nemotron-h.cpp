@@ -7,10 +7,13 @@ void llama_model_nemotron_h::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
     ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
+    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.n_layer_nextn, false);
+    GGML_ASSERT(hparams.n_layer_nextn < hparams.n_layer_all && "n_layer_nextn must be < n_layer_all");
+
     // A layer is recurrent IFF the n_head_kv value is set to 0 and
-    // the n_ff value is set to 0
-    for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
-        hparams.is_recr_impl[i] = (hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0);
+    // the n_ff value is set to 0. An appended MTP block is dense.
+    for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
+        hparams.is_recr_impl[i] = i < hparams.n_layer() && hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0;
     }
 
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -114,6 +117,29 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader &) {
                 layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias",   i), {hparams.n_ff(i)}, TENSOR_NOT_REQUIRED);
             }
         }
+    }
+
+    // the MTP block (attention and MoE in one layer) is not used
+    for (int i = n_layer; i < n_layer_all; ++i) {
+        const int flags = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+        const int64_t n_ff_exp = hparams.n_ff_exp;
+
+        create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd},           flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd},           flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd},           flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_NORM,              "weight", i), {n_embd},           flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * hparams.n_head(i)}, flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, hparams.n_embd_k_gqa(i)},           flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, hparams.n_embd_v_gqa(i)},           flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * hparams.n_head(i), n_embd}, flags);
+        create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM,   "weight", i), {n_embd},                         flags);
+        create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert},               flags);
+        create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert},                       flags);
+        create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, moe_n_embd, n_expert}, flags);
+        create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {moe_n_embd, n_ff_exp, n_expert}, flags);
+        create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,   "weight", i), {hparams.n_ff_shexp, n_embd},     flags);
+        create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,     "weight", i), {n_embd, hparams.n_ff_shexp},     flags);
     }
 }
 

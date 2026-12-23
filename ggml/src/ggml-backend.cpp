@@ -1677,6 +1677,31 @@ static bool ggml_backend_sched_prefetch_eligible(const ggml_tensor * input, cons
     return ids && ids->ne[0]*ids->ne[1] >= min_ids*input->ne[2];
 }
 
+// Device kernels read the last row of a quantized matrix up to a padded width. The buffer type adds that padding to the
+// allocation size, and it has to be zero: old data of a slot behind the weight can decode to NaN.
+static size_t ggml_backend_sched_padded_size(ggml_backend_t backend, const ggml_tensor * tensor) {
+    return ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(backend), tensor);
+}
+
+// queued on the stream of the backend, behind the upload of the weight
+static void ggml_backend_sched_clear_padding(ggml_backend_t backend, const ggml_tensor * tensor, size_t padded_size) {
+    static const char zeros[4096] = {};
+    const size_t n_bytes = ggml_nbytes(tensor);
+    for (size_t offs = n_bytes; offs < padded_size; ) {
+        const size_t n = std::min(sizeof(zeros), padded_size - offs);
+        ggml_tensor pad = {};
+        pad.type   = GGML_TYPE_I8;
+        pad.buffer = tensor->buffer;
+        pad.data   = (char *) tensor->data + offs;
+        pad.ne[0]  = (int64_t) n;
+        pad.ne[1]  = pad.ne[2] = pad.ne[3] = 1;
+        pad.nb[0]  = 1;
+        pad.nb[1]  = pad.nb[2] = pad.nb[3] = n;
+        ggml_backend_tensor_set_async(backend, &pad, zeros, 0, n);
+        offs += n;
+    }
+}
+
 static size_t ggml_backend_sched_prefetch_max_size(ggml_backend_sched_t sched) {
     size_t max_size = 0;
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -1687,7 +1712,7 @@ static size_t ggml_backend_sched_prefetch_max_size(ggml_backend_sched_t sched) {
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             const ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_prefetch_eligible(input, split->graph.nodes[0])) {
-                max_size = std::max(max_size, ggml_nbytes(input));
+                max_size = std::max(max_size, ggml_backend_sched_padded_size(sched->backends[split->backend_id], input));
             }
         }
     }
@@ -2275,7 +2300,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     if (ggml_backend_sched_prefetch_eligible(input, node) && node->src[0] == input_cpy) {
                         // 2*n_expert (thecodacus) fired at pp64 and lost on 1660 Ti;
                         // 4*n_expert needs ~128 tokens at top-k 8.
-                        if (ggml_backend_sched_prefetch_init(sched, split_backend, ggml_nbytes(input), false)) {
+                        const size_t padded_size = ggml_backend_sched_padded_size(split_backend, input);
+                        if (ggml_backend_sched_prefetch_init(sched, split_backend, padded_size, false)) {
                             const int slot = sched->prefetch_cur;
                             sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
                             if (sched->prefetch_used[slot]) {
@@ -2290,6 +2316,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             if (!upload_weight(split, input_id, sched->prefetch_backend, input_cpy)) {
                                 ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
                             }
+                            ggml_backend_sched_clear_padding(sched->prefetch_backend, input_cpy, padded_size);
                             ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
                             ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
                             split_prefetch_slot = slot;
@@ -2298,10 +2325,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
                 }
                 // a copy bound to a borrowed slot (slot 0 replaces the gallocr copy) overwrites the owner's data
+                bool in_borrowed_slot = false;
                 for (int i = 0; i < GGML_SCHED_MAX_PREFETCH_SLOTS; i++) {
                     if (sched->prefetch_borrowed[i] && (char *) input_cpy->data >= (char *) sched->prefetch_base[i] &&
                             (char *) input_cpy->data < (char *) sched->prefetch_base[i] + sched->prefetch_size[i]) {
                         sched->prefetch_written[i] = true;
+                        in_borrowed_slot = true;
                     }
                 }
                 // wait for the split backend to finish using the input before overwriting it
@@ -2365,6 +2394,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         last_id = id;
                     }
                     copy_experts(first_id, last_id);
+                    if (in_borrowed_slot && last_id == n_expert - 1) {
+                        ggml_backend_sched_clear_padding(split_backend, input_cpy, ggml_backend_sched_padded_size(split_backend, input));
+                    }
                 } else {
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
