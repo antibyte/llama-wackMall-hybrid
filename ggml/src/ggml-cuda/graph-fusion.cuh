@@ -51,6 +51,34 @@ struct ggml_cuda_gdn_prologue {
     const float *       beta_raw = nullptr;         // beta = sigmoid(beta_raw), same layout as beta
 };
 
+// Everything between the projections of one token and the gated_delta_net of a delta product layer (GGML_CUDA_GDN_STEP_FUSION):
+// a chain of steps of which the first one decays the state and the last one reads it, see gated_delta_net_step_cuda.
+struct ggml_cuda_gdn_step {
+    const float * q      = nullptr; // [S_k, heads], one step
+    const float * k      = nullptr; // [S_k, heads, steps]
+    const float * v      = nullptr; // [S_v, H, steps]
+    const float * beta   = nullptr; // [H, steps], before the sigmoid
+    const float * g      = nullptr; // [H], decay = softplus(g + g_bias) * g_a, one step
+    const float * g_bias = nullptr;
+    const float * g_a    = nullptr;
+    float         q_eps  = 0.0f;    // q and k: rms_norm(x, eps) * scale
+    float         k_eps  = 0.0f;
+    float         q_scale = 1.0f;
+    float         k_scale = 1.0f;
+};
+
+// dst = rms_norm(x * silu(gate)) * w over rows of ncols values, also the q8_1 copy of dst (GGML_CUDA_NORM_GATE_FUSION)
+struct ggml_cuda_norm_gated {
+    const float *       x     = nullptr;
+    const float *       gate  = nullptr;
+    const float *       w     = nullptr;
+    ggml_tensor *       dst   = nullptr;
+    const ggml_tensor * q8_1  = nullptr;
+    int                 ncols = 0;
+    int                 nrows = 0;
+    float               eps   = 0.0f;
+};
+
 // a one-column matvec that also does the work of the nodes behind it and writes their output (ggml_cuda_mm_epilogue)
 struct ggml_cuda_mm_takeover {
     ggml_tensor *                 dst = nullptr;
@@ -58,6 +86,11 @@ struct ggml_cuda_mm_takeover {
     // conv epilogue: the state view it reads and the copies it replaces
     const ggml_tensor *           conv_a      = nullptr;
     const ggml_tensor *           conv_cpy[2] = { nullptr, nullptr };
+    // the conv output, if the conv takes only the first rows and dst is the output of the matvec
+    ggml_tensor *                 conv_out    = nullptr;
+    // bias + W*x with short rows: ggml_cuda_mul_mat_vec_q_narrow does it, q8_1: tensor that later matvecs read
+    const ggml_tensor *           narrow_bias = nullptr;
+    const ggml_tensor *           q8_1        = nullptr;
 };
 
 #define GGML_CUDA_Q8_1_REUSE_BYTES     (1u << 20)
@@ -82,6 +115,7 @@ struct ggml_cuda_norm_row {
     float *       sum     = nullptr;
     int           add_idx = -1;    // node index of the add: folded only if no other fusion ran it
     const ggml_tensor * q8_1 = nullptr; // also write the q8_1 copy of y for the matvecs that read this tensor (y or its reshape)
+    const float * shift   = nullptr; // y = rms_norm(x) * w + shift (GGML_CUDA_NORM_SHIFT_FUSION)
 };
 
 struct ggml_cuda_graph_fusion {
@@ -91,6 +125,8 @@ struct ggml_cuda_graph_fusion {
     std::unordered_map<const ggml_tensor *, ggml_cuda_ssm_conv_concat> conv; // keyed by the SSM_CONV node
     int n_conv_res = 0; // convs that also run their residual add and scale (GGML_CUDA_CONV_RESIDUAL_FUSION)
     std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_prologue>    gdn;  // keyed by the GATED_DELTA_NET node
+    std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_step>        gdn_step;
+    std::unordered_map<const ggml_tensor *, ggml_cuda_norm_gated>      norm_gated; // keyed by the RMS_NORM node
     std::unordered_map<const ggml_tensor *, ggml_cuda_mm_takeover>     mm;   // keyed by the MUL_MAT / MUL_MAT_ID node
 
     std::unordered_map<const ggml_tensor *, ggml_cuda_norm_row>        norm; // keyed by the RMS_NORM node
@@ -138,6 +174,15 @@ struct ggml_cuda_graph_fusion {
         slot.hi    = hi;
         slot.used  = ++q8_1_clock;
         return slot;
+    }
+
+    // slot for the copy of t that the kernel which produces t writes itself; the matvecs that read t find it
+    void * q8_1_claim_fresh(const ggml_tensor * t) {
+        const int64_t key[8] = { (int64_t) (uintptr_t) t->data, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                 (int64_t) (t->nb[1] / sizeof(float)), (int64_t) (t->nb[2] / sizeof(float)), (int64_t) (t->nb[3] / sizeof(float)) };
+        ggml_cuda_q8_1_slot & slot = q8_1_claim(key, (const char *) t->data, (const char *) t->data + ggml_nbytes(t));
+        slot.fresh = true;
+        return slot.buf;
     }
 
     // a write to [data, data + n) invalidates the copies of that memory
@@ -188,6 +233,14 @@ static inline const ggml_cuda_norm_row * ggml_cuda_graph_fusion_norm(const ggml_
     }
     auto it = ctx.graph_fusion->norm.find(node);
     return it == ctx.graph_fusion->norm.end() ? nullptr : &it->second;
+}
+
+static inline const ggml_cuda_gdn_step * ggml_cuda_graph_fusion_gdn_step(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (ctx.graph_fusion == nullptr || ctx.graph_fusion->gdn_step.empty()) {
+        return nullptr;
+    }
+    auto it = ctx.graph_fusion->gdn_step.find(node);
+    return it == ctx.graph_fusion->gdn_step.end() ? nullptr : &it->second;
 }
 
 static inline const ggml_cuda_gdn_prologue * ggml_cuda_graph_fusion_gdn(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {

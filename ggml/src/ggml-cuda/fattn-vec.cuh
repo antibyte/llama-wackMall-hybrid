@@ -673,6 +673,31 @@ static int ggml_cuda_fattn_vec_gqa_quant_maxq() {
     return value;
 }
 
+// GGML_CUDA_FA_VEC_GQA=1 (default 0): decode with F16 K/V, one block per K/V head computes its 2-4 Q heads, so K and V are
+// read once per group instead of once per Q head. For F32 masks (Inkling: 24 Q heads on 8 K/V heads), and for F16 masks if
+// the tile kernel cannot pack the group (it takes powers of two; Dory 2: 24 on 8).
+static bool ggml_cuda_fattn_vec_gqa_f16() {
+    static const bool value = getenv("GGML_CUDA_FA_VEC_GQA") != nullptr && atoi(getenv("GGML_CUDA_FA_VEC_GQA")) != 0;
+    return value;
+}
+
+// F16 mask: true if ggml_cuda_flash_attn_ext_vec_case packs the 3 Q heads of a K/V head
+static bool ggml_cuda_fattn_vec_gqa_f16_mask(const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return ggml_cuda_fattn_vec_gqa_f16() && Q->ne[1] == 1 && Q->ne[2] == 3*K->ne[2] && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+        (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && V->ne[0] == Q->ne[0] && max_bias == 0.0f && logit_softcap == 0.0f &&
+        (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1));
+}
+
 struct ggml_cuda_fattn_vec_gqa_layout {
     int heads;   // Q heads per block, 0 = no packing
     int queries; // queries per block
@@ -757,9 +782,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         // instantiated for F16 K/V only, one query, no softcap (ggml_cuda_get_best_fattn_kernel checks this)
         if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
             GGML_ASSERT(Q->ne[1] == 1 && logit_softcap == 0.0f);
-            // GGML_CUDA_FA_VEC_GQA=1 (default 0): one block per K/V head computes its 2-4 Q heads, so K and V are read
-            // once per group instead of once per Q head (Inkling: 24 Q heads on 8 K/V heads)
-            static const bool gqa_pack = getenv("GGML_CUDA_FA_VEC_GQA") != nullptr && atoi(getenv("GGML_CUDA_FA_VEC_GQA")) != 0;
+            const bool gqa_pack = ggml_cuda_fattn_vec_gqa_f16();
             float max_bias;
             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
             const int gqa = int(Q->ne[2] / dst->src[1]->ne[2]);
@@ -776,6 +799,13 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
             GGML_ABORT("fatal error");
         }
         return;
+    }
+
+    if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        if (ggml_cuda_fattn_vec_gqa_f16_mask(dst)) {
+            ggml_cuda_flash_attn_ext_vec_case_impl<D, 3, type_K, type_V, false, false, 3>(ctx, dst);
+            return;
+        }
     }
 
     if (Q->ne[1] == 1) {

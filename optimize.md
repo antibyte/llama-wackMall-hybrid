@@ -1,3 +1,38 @@
+# Dory 2.0 4B: Antwort von 46 auf 53 Tokens/s, 516 statt 1621 Kernel je Token, vom 2026-12-24
+
+Ryzen 7 4800H, GTX 1660 Ti (Speicher 6000 MHz), Profil Performance. Q6_K, 2 Schleifen, 64k Kontext, Wortauswahl mit Temperatur 1,0. Alter und neuer Build im Wechsel, je zwei Durchgaenge.
+
+| Tokens/s | bisher | neu | |
+|---|---:|---:|---:|
+| Antwort, kurzer Chat | 46,2 | 53,2 | +15 % |
+| Antwort nach 5,3k Tokens | 42,7 | 51,0 | +19 % |
+| Antwort nach 14,2k Tokens | 37,8 | 47,9 | +27 % |
+| Antwort nach 58k Tokens (neu: ein Lauf mit 56k, bisher: aus der ersten Fassung) | 25 | 37,4 | +50 % |
+| Eingabe 5,3k / 14,2k | 614 / 565 | 628 / 576 | +2 % |
+
+Bis auf `GGML_CUDA_FA_VEC_GQA` aendert nichts davon das Ergebnis: die fuenf besten Wahrscheinlichkeiten von 200 Tokens sind nach kurzer Eingabe und nach 5,3k Tokens bis aufs letzte Bit gleich. Alle CUDA-Schalter haben den Standard 0.
+
+- **`LLAMA_DORY2_JOIN_ROWS`** (Standard 1): v, k, q, beta, alpha und das Ausgangs-Gate einer Schicht liegen im GPU-Speicher direkt hintereinander. Ein Token liest sie als eine Matrix, also ein Produkt statt sechs. Kein zusaetzlicher Speicher. Mit LoRA oder anderem Puffertyp rechnet der Graph sie einzeln.
+- **`GGML_CUDA_GDN_STEP_FUSION`:** ein Kernel je Delta-Net-Schicht macht alles zwischen Projektion und `gated_delta_net`: Norm von q und k, Sigmoid, Softplus, Auffuellen, Kopie von v.
+- **`GGML_CUDA_NORM_GATE_FUSION`, `GGML_CUDA_NORM_SHIFT_FUSION`:** `rms_norm(x * silu(g)) * w` und `rms_norm(x) * w + shift` in einem Kernel, dazu die q8_1-Kopie fuer das naechste Produkt.
+- **`GGML_CUDA_MMVQ_EPI_SCALE_ADD`, `GGML_CUDA_MMVQ_EPI_RELU_SQR`:** das Produkt skaliert und addiert sein Ergebnis selbst oder rechnet `relu(x)^2`.
+- **`GGML_CUDA_MMVQ_NARROW`:** eigener Kernel fuer Q6_K-Matrizen mit 256 oder 512 Spalten (Rueckweg der Adapter, 62 je Token). Er quantisiert den kurzen Eingang selbst.
+- **`GGML_CUDA_NORM_SPLIT`:** die Norm einer Zeile laeuft auf drei statt einem SM, 6,4 -> 4,4 us, 111 mal je Token.
+- **`GGML_CUDA_MMVQ_Q6_K_NCOLS1_ROWS4_MIN=4096`:** grosse Matrizen nehmen vier Zeilen je Block, kleine weiter zwei. +1,5 %. Vier Zeilen ueberall bremsen die kleinen.
+- **`GGML_CUDA_FA_VEC_GQA`** packt jetzt auch F16-Masken mit drei Anfrage-Koepfen je K/V-Kopf. Der Kachel-Kernel kann nur Zweierpotenzen und las K und V dreimal. +5 % nach 5k, +12 % nach 14k Tokens. Gerundet wird anders, der Fehler gegen die CPU ist 10 bis 20 % kleiner als vorher.
+- **`LLAMA_SAMPLER_TOP_K_PREFILTER`** (Standard 1, alle Modelle): beginnt die Auswahl mit Top-K, kommen nur Tokens in die Kandidatenliste, die Top-K auch nehmen kann. Pause zwischen zwei Tokens 0,55 -> 0,38 ms bei 131072 Tokens Vokabular. Mit Grammatik vor der Auswahl oder erzwungenem Token gilt weiter die ganze Liste.
+- **`get_has_shift()`** sah vor jedem Token alle Zellen des Zwischenspeichers durch, bei 64k Kontext messbar. Jetzt nur noch, wenn es eine Verschiebung gibt.
+- **Eingaben laenger halten:** ein Kernel, der fruehere Knoten uebernimmt, liest deren Eingaben spaeter als im Graphen steht. `ggml_cuda_graph_keep_until` traegt sie vor der Speicherplanung als unbenutzte Quelle ein, sonst liegt dort schon ein anderes Ergebnis.
+- **Fehler dabei gefunden:** `GGML_CUDA_MMVQ_EPI_BIAS_SUM` laesst eine Kette von Additionen weg, der schmale Kernel uebernahm danach denselben Knoten und las die fehlende Summe. Der volle Lauf von `test-backend-ops` mit den Schaltern des Rezepts fand das, ohne Schalter waere es nicht aufgefallen.
+- **Was jetzt begrenzt:** die Produkte lesen mit 245 bis 268 von 288 GB/s, die Attention mit 237 GB/s. 50 Tokens/s halten bis etwa 8k Tokens im Chat.
+- **Funktion ueber den Server:** Werkzeuge 4/4, JSON-Ausgabe richtig, drei von drei Angaben in 10k und in 46k Tokens (ein Lauf). Gleicher Text mit und ohne Vorfilter. Grafikspeicher bei 64k Kontext 5386 MiB.
+- **NemoChonk** mit diesem Stand, je zwei Laeufe: Eingabe 3,9k 116 -> 118, Antwort 16,0 bis 20,8 -> 17,1 bis 20,8 Tokens/s.
+- **Verworfen:** Wortauswahl auf der GPU (51,1 gegen 51,8), eine Zeile je Block (44,2), q8_0 fuer den KV (nicht schneller als f16 mit `GGML_CUDA_FA_VEC_GQA`).
+
+## Defekte Speicherzelle auf dieser GTX 1660 Ti
+
+Dieselbe Anfrage gab zu zufaelligen Zeiten eines von zwei Ergebnissen, auch im alten Build. Ursache ist eine Zelle im Grafikspeicher: in `blk.20.ffn_up.weight` wurde im Betrieb aus 0x95 ein 0x91. Ein Speichertest ohne Modell findet dasselbe Bit (1 -> 0, bei 1270 MiB der Belegung) als einzigen Fehler in 5,25 GB und 13 Mustern, bei normalem Takt. Beim Vergleich von Ausgaben deshalb mehrere frisch gestartete Server vergleichen.
+
 # Dory 2.0 4B: neue Architektur, Delta-Net-Kernel mit vier Spalten je Warp, vom 2026-12-24
 
 Ryzen 7 4800H, GTX 1660 Ti, Profil Performance. Datei: aus NVIDIAs BF16 selbst auf Q6_K gebracht (3,2 GiB). 14 Eingabeschichten, 24 gemeinsame Schichten mit `num_loops` Durchlaeufen (Standard hier 2), 14 Ausgabeschichten. Port von llama.cpp PR 32766.

@@ -4884,6 +4884,137 @@ struct test_kda_decode_layer : public test_case {
     }
 };
 
+// One decode token through a delta product layer and the feed-forward layer behind it as dory2 builds them: norms with a
+// shift, a low-rank adapter on the input, one matrix for all projections, a causal conv on the cached state, a chain of
+// delta-net steps on a cached state, gated output norm, gated residuals. The CUDA backend folds nearly all of the small
+// nodes into the kernels around them; the cache contents are part of the output.
+struct test_gdp_decode_layer : public test_case {
+    const ggml_type type_w;
+    const int64_t   n_embd;
+    const int64_t   sk; // key size
+    const int64_t   hk; // key heads
+    const int64_t   sv; // value size
+    const int64_t   hv; // value heads
+    const int64_t   m;  // steps
+    const int32_t   src_row;
+    const int32_t   dst_row;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDP_DECODE_LAYER";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // Six quantized products in a row. For the K types the CPU quantizes their inputs in blocks of 256 and the GPU in blocks
+    // of 32: up to 7e-3 with and without the fusions. For Q8_0 both do the same.
+    double max_nmse_err() override { return type_w == GGML_TYPE_Q8_0 ? 2e-4 : 2e-2; }
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_w, n_embd, sk, hk, sv, hv, m, src_row, dst_row);
+    }
+
+    test_gdp_decode_layer(ggml_type type_w = GGML_TYPE_Q6_K, int64_t n_embd = 2048, int64_t sk = 64, int64_t hk = 8, int64_t sv = 32,
+            int64_t hv = 32, int64_t m = 3, int32_t src_row = 1, int32_t dst_row = 1)
+        : type_w(type_w), n_embd(n_embd), sk(sk), hk(hk), sv(sv), hv(hv), m(m), src_row(src_row), dst_row(dst_row) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d_conv   = 4;
+        const int64_t rank     = 256;
+        const int64_t n_ff     = 2*n_embd;
+        const int64_t kd       = sk*hk;
+        const int64_t vd       = sv*hv;
+        const int64_t channels = m*vd + (m + 1)*kd;
+        const int64_t n_conv   = (d_conv - 1)*channels;
+        const int64_t n_state  = sk*sv*hv;
+
+        const auto vec = [&](int64_t n) { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n); };
+        const auto mat = [&](int64_t n_in, int64_t n_out) { return ggml_new_tensor_2d(ctx, type_w, n_in, n_out); };
+
+        ggml_tensor * conv_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, 3);
+        ggml_tensor * states     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, 3);
+        ggml_tensor * w_conv     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, channels);
+        ggml_tensor * ids        = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * ssm_a      = vec(hv);
+        ggml_set_name(ssm_a, "ssm_a");
+        ggml_set_name(ids, "ids");
+
+        const auto norm = [&](ggml_tensor * x) {
+            return ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), vec(n_embd)), vec(n_embd));
+        };
+
+        ggml_tensor * x   = ggml_scale(ctx, vec(n_embd), 1.5f);
+        ggml_tensor * cur = norm(x);
+        ggml_tensor * adapter = ggml_mul(ctx, ggml_mul_mat(ctx, mat(n_embd, rank), cur), vec(rank));
+        cur = ggml_add(ctx, cur, ggml_mul_mat(ctx, mat(rank, n_embd), adapter));
+
+        ggml_tensor * all = ggml_mul_mat(ctx, mat(n_embd, channels + (m + 1)*hv + vd), cur);
+        const auto project = [&](int64_t offset, int64_t n) {
+            return ggml_view_2d(ctx, all, n, 1, all->nb[1], offset*all->nb[0]);
+        };
+
+        ggml_tensor * conv_state = ggml_reshape_3d(ctx, ggml_get_rows(ctx, conv_cache, ids), d_conv - 1, channels, 1);
+        ggml_tensor * mixed      = ggml_view_3d(ctx, all, channels, 1, 1, all->nb[1], all->nb[1], 0);
+        ggml_tensor * conv_x     = ggml_concat(ctx, conv_state, ggml_transpose(ctx, mixed), 0);
+        ggml_tensor * last       = ggml_view_3d(ctx, conv_x, d_conv - 1, channels, 1, conv_x->nb[1], conv_x->nb[2], conv_x->nb[0]);
+        ggml_tensor * conv_cpy   = ggml_cpy(ctx, last, ggml_view_2d(ctx, conv_cache, n_conv, 1, conv_cache->nb[1], dst_row*conv_cache->nb[1]));
+        ggml_tensor * conv       = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w_conv));
+
+        const auto part = [&](int64_t offset, int64_t width, int64_t heads, int64_t steps) {
+            return ggml_view_4d(ctx, conv, width, heads, steps, 1, width*conv->nb[0], width*heads*conv->nb[0], conv->nb[1], offset*conv->nb[0]);
+        };
+        const auto l2_norm = [&](ggml_tensor * t) {
+            return ggml_scale(ctx, ggml_rms_norm(ctx, t, 1e-6f/float(sk)), 1.0f/sqrtf(float(sk)));
+        };
+        ggml_tensor * v = part(0,             sv, hv, m);
+        ggml_tensor * k = l2_norm(part(m*vd,        sk, hk, m));
+        ggml_tensor * q = l2_norm(part(m*(vd + kd), sk, hk, 1));
+
+        ggml_tensor * beta = ggml_sigmoid(ctx, project(channels, m*hv));
+        ggml_tensor * g    = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, project(channels + m*hv, hv), vec(hv))), ssm_a);
+        q = ggml_pad_ext(ctx, q, 0, 0, 0, 0, m - 1, 0, 0, 0);
+        g = ggml_pad(ctx, ggml_reshape_3d(ctx, g, hv, 1, 1), 0, m - 1, 0, 0);
+
+        ggml_tensor * state = ggml_reshape_4d(ctx, ggml_get_rows(ctx, states, ids), sk, sv, hv, 1);
+        ggml_tensor * gdn = ggml_gated_delta_net(ctx, ggml_reshape_4d(ctx, q, sk, hk, m, 1), ggml_reshape_4d(ctx, k, sk, hk, m, 1),
+            ggml_cont_4d(ctx, v, sv, hv, m, 1), ggml_reshape_4d(ctx, g, 1, hv, m, 1), ggml_reshape_4d(ctx, beta, 1, hv, m, 1), state, 1);
+        ggml_gated_delta_net_set_out_stride (gdn, (int32_t) m);
+        ggml_gated_delta_net_set_interleaved(gdn, true);
+        ggml_tensor * out = ggml_view_4d(ctx, gdn, sv, hv, m, 1, sv*gdn->nb[0], vd*gdn->nb[0], m*vd*gdn->nb[0], 0);
+        ggml_tensor * state_cpy = ggml_cpy(ctx, ggml_view_1d(ctx, gdn, n_state, m*vd*gdn->nb[0]), ggml_view_1d(ctx, states, n_state, dst_row*states->nb[1]));
+
+        out = ggml_view_3d(ctx, out, sv, hv, 1, out->nb[1], m*out->nb[2], (m - 1)*out->nb[2]);
+        out = ggml_mul(ctx, ggml_cont_2d(ctx, out, vd, 1), ggml_silu(ctx, project(channels + (m + 1)*hv, vd)));
+        out = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, out, vd/hk, hk, 1), 1e-6f);
+        out = ggml_mul(ctx, ggml_reshape_2d(ctx, out, vd, 1), vec(vd));
+        ggml_tensor * y = ggml_add(ctx, x, ggml_mul(ctx, ggml_mul_mat(ctx, mat(vd, n_embd), out), vec(n_embd)));
+
+        cur = ggml_sqr(ctx, ggml_relu(ctx, ggml_mul_mat(ctx, mat(n_embd, n_ff), norm(y))));
+        y   = ggml_add(ctx, y, ggml_mul(ctx, ggml_mul_mat(ctx, mat(n_ff, n_embd), cur), vec(n_embd)));
+
+        ggml_tensor * result = ggml_concat(ctx, ggml_reshape_1d(ctx, conv_cpy, n_conv), ggml_reshape_1d(ctx, state_cpy, n_state), 0);
+        result = ggml_concat(ctx, result, ggml_reshape_1d(ctx, y, n_embd), 0);
+        ggml_set_name(result, "out");
+        return result;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "ids") == 0) {
+                ggml_backend_tensor_set(t, &src_row, 0, sizeof(src_row));
+            } else if (strcmp(t->name, "ssm_a") == 0) {
+                init_tensor_uniform(t, 0.1f, 2.0f);
+            } else if (ggml_is_quantized(t->type)) {
+                // products of about 1, so that no part dominates the error
+                init_tensor_uniform(t, -0.05f, 0.05f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // sum of the 8 rows of one tensor (weighted MoE expert outputs) + GGML_OP_MUL_MAT of another input (shared expert):
 // the CUDA backend adds the rows up inside the matvec
 struct test_mul_mat_bias_sum : public test_case {
@@ -10831,6 +10962,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_head_mask(128, 8, 3, 1024, false));
     test_cases.emplace_back(new test_flash_attn_ext_head_mask( 64, 4, 3, 1536, true));
+    // one query with F16 K/V and an F16 mask, 3 Q heads per K/V head (Dory 2 decode)
+    for (int64_t hs : {64, 128, 256}) {
+        for (int64_t kv : {512, 4096, 8192}) {
+            for (bool sinks : {false, true}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {3, 1}, kv, 1, true, sinks, 0.0f, 0.0f,
+                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 4096, 1, false, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // one query with q8_0 K/V and GQA 2-12, for GGML_CUDA_FA_VEC_GQA_QUANT (Q heads of one K/V head in one block)
     for (int64_t hs : {64, 128, 256}) {
         for (int64_t gqa : {2, 3, 4, 6, 8, 12}) {
@@ -11006,6 +11147,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_w : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K }) {
         test_cases.emplace_back(new test_kda_decode_layer(type_w, 8, 64, 1, 1));
         test_cases.emplace_back(new test_kda_decode_layer(type_w, 4, 128, 0, 2));
+        test_cases.emplace_back(new test_gdp_decode_layer(type_w, 2048,  64, 8, 32, 32, 3, 1, 1));
+        test_cases.emplace_back(new test_gdp_decode_layer(type_w,  512,  64, 4, 16, 32, 2, 0, 2));
+        test_cases.emplace_back(new test_gdp_decode_layer(type_w, 3072, 128, 4, 32, 16, 4, 2, 0));
         test_cases.emplace_back(new test_mul_mat_id_weighted(type_w, 16, 8, 384, 256));
         test_cases.emplace_back(new test_mul_mat_id_weighted(type_w, 16, 8, 1536, 512));
         test_cases.emplace_back(new test_mul_mat_bias_sum(type_w, 1536, 512));

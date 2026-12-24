@@ -535,6 +535,17 @@ struct llama_model_dory2 : public llama_model_base {
 
     void build_static_values();
 
+    // Projections of the same input that lie behind each other in one buffer, seen as one matrix: one product instead of
+    // up to six (LLAMA_DORY2_JOIN_ROWS, default 1). By layer of the file, nullptr: not joined.
+    struct joined_rows {
+        ggml_tensor * qkv = nullptr; // attention: q, k, v; delta product: v, k, q
+        ggml_tensor * all = nullptr; // delta product: v, k, q, beta, alpha, output gate
+    };
+    std::vector<joined_rows> joined;
+    ggml_context_ptr         joined_ctx;
+
+    void join_projections();
+
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
 

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -111,6 +112,60 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// LLAMA_SAMPLER_TOP_K_PREFILTER=0 (default 1): build the candidate list from the whole vocabulary even if the chain starts with top-k
+static bool top_k_prefilter_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_SAMPLER_TOP_K_PREFILTER");
+        return !e || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Collects the candidates that a top-k with this k can select, in id order, and some more. The k-th largest maximum of small
+// blocks is a lower bound of the k-th largest logit. Returns false if that does not pay off.
+static bool top_k_prefilter(const float * logits, int n_vocab, int k, std::vector<float> & block_max, std::vector<llama_token_data> & cur) {
+    constexpr int block = 64;
+    constexpr int lanes = 16;
+    const int n_blocks = n_vocab/block;
+    if (k <= 0 || k > n_blocks/4) {
+        return false;
+    }
+
+    block_max.resize(2*n_blocks);
+    for (int b = 0; b < n_blocks; ++b) {
+        const float * x = logits + b*block;
+        float m[lanes];
+        std::copy(x, x + lanes, m);
+        for (int i = lanes; i < block; i += lanes) {
+            for (int j = 0; j < lanes; ++j) {
+                m[j] = x[i + j] > m[j] ? x[i + j] : m[j];
+            }
+        }
+        block_max[b] = *std::max_element(m, m + lanes);
+    }
+    const auto sorted = block_max.begin() + n_blocks;
+    std::copy(block_max.begin(), sorted, sorted);
+    std::nth_element(sorted, sorted + k - 1, block_max.end(), std::greater<float>());
+    const float bound = sorted[k - 1];
+
+    cur.clear();
+    for (int b = 0; b < n_blocks; ++b) {
+        if (block_max[b] >= bound) {
+            for (int i = b*block; i < (b + 1)*block; ++i) {
+                if (logits[i] >= bound) {
+                    cur.push_back(llama_token_data{i, logits[i], 0.0f});
+                }
+            }
+        }
+    }
+    for (int i = n_blocks*block; i < n_vocab; ++i) {
+        if (logits[i] >= bound) {
+            cur.push_back(llama_token_data{i, logits[i], 0.0f});
+        }
+    }
+    return cur.size() >= (size_t) k; // fewer: NaN
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -124,6 +179,8 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    std::vector<float> block_max = {}; // see top_k_prefilter
+
     void reset() {
         prev.clear();
 
@@ -133,8 +190,32 @@ struct common_sampler {
         }
     }
 
+    // number of the largest logits that decide the result if the chain starts with top-k, else 0
+    int32_t n_top_candidates() const {
+        // the thinking budget forces a token or takes out the few end tokens
+        if (rbudget && common_reasoning_budget_get_forced_token(rbudget) != LLAMA_TOKEN_NULL) {
+            return 0;
+        }
+        int32_t n_removed = 64;
+        for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+            const char * name = llama_sampler_name(llama_sampler_chain_get(chain, i));
+            if (name[0] == '?') { // a disabled sampler
+                continue;
+            }
+            name += name[0] == '+' || name[0] == '-'; // one that could run on a backend
+            if (strcmp(name, "logit-bias") == 0 && std::all_of(params.logit_bias.begin(), params.logit_bias.end(),
+                    [](const llama_logit_bias & b) { return b.bias <= 0.0f; })) {
+                n_removed += params.logit_bias.size();
+                continue;
+            }
+            return strcmp(name, "top-k") == 0 && params.top_k > 0 ? params.top_k + n_removed : 0;
+        }
+        return 0;
+    }
+
     // raw: the full logits even if a backend sampler already filtered them
-    void set_logits(struct llama_context * ctx, int idx, bool raw = false) {
+    // chain_only: apart from the thinking budget, only the chain looks at the candidates
+    void set_logits(struct llama_context * ctx, int idx, bool raw = false, bool chain_only = false) {
         const float *       raw_logits     = raw ? llama_get_raw_logits_ith(ctx, idx) : nullptr;
         const float *       sampled_probs  = raw_logits ? nullptr : llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = raw_logits ? nullptr : llama_get_sampled_logits_ith    (ctx, idx);
@@ -160,9 +241,12 @@ struct common_sampler {
         } else {
             const auto * logits = raw_logits ? raw_logits : llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+            const int32_t n_top = chain_only && top_k_prefilter_enabled() ? n_top_candidates() : 0;
+            if (n_top <= 0 || !top_k_prefilter(logits, n_vocab, n_top, block_max, cur)) {
+                cur.resize(n_vocab);
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
@@ -697,7 +781,7 @@ static llama_token common_sampler_sample_impl(struct common_sampler * gsmpl, str
     auto & cur   = gsmpl->cur;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, false, !(grammar_first && grammar_should_apply(gsmpl)));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

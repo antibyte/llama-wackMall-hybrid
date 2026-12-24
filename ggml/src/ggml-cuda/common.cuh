@@ -1603,9 +1603,15 @@ struct ggml_cuda_mm_epilogue {
     float *         conv_dst[2]     = { nullptr, nullptr }; // new state rows, nullptr = unused
     int32_t         conv_dst_col[2] = { 0, 0 };             // first column (0 or 1) of [state | result] copied to conv_dst
     int32_t         conv_silu       = 0;
+    // only rows [0, conv_rows) run the conv and go to conv_out, the others go to dst as they are; 0: all rows, to dst
+    int64_t         conv_rows       = 0;
+    float *         conv_out        = nullptr;
+    const float *   out_scale       = nullptr; // result = result * out_scale[row], then + bias[row] if set (mul, add)
+    int32_t         relu_sqr        = 0;       // result = max(result, 0)^2
 
     bool any() const {
-        return chan_weight != nullptr || out_mul != nullptr || bias != nullptr || sum_src != nullptr || conv_w != nullptr;
+        return chan_weight != nullptr || out_mul != nullptr || bias != nullptr || sum_src != nullptr || conv_w != nullptr ||
+               out_scale != nullptr || relu_sqr != 0;
     }
 };
 

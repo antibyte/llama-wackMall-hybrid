@@ -91,6 +91,16 @@ static int get_q6_k_ncols1_rows_override() {
     return value;
 }
 
+// GGML_CUDA_MMVQ_Q6_K_NCOLS1_ROWS4_MIN=N (default 0 = off): matrices with at least N rows take 4 rows per block. Fewer
+// blocks start faster, but a small matrix then leaves too many SMs idle at its end.
+static int get_q6_k_ncols1_rows4_min() {
+    static const int value = [] {
+        const char * env = std::getenv("GGML_CUDA_MMVQ_Q6_K_NCOLS1_ROWS4_MIN");
+        return env != nullptr && std::atoi(env) > 0 ? std::atoi(env) : INT_MAX;
+    }();
+    return value;
+}
+
 // MUL_MAT_ID: routed Q6_K experts. With K=512 (Ling down_exps) one row per block holds two
 // superblocks, so the block overhead dominates (143 GB/s). 0 keeps one row per block.
 static int get_q6_k_ids_ncols1_rows_override() {
@@ -676,16 +686,40 @@ enum mmv_epilogue_kind {
     MMV_EPILOGUE_CONV   = 3,
     MMV_EPILOGUE_BIAS   = 4,
     MMV_EPILOGUE_SUM    = 5,
+    // only for the types of ggml_cuda_mmvq_more_epilogues
+    MMV_EPILOGUE_CONV_PART = 6,
+    MMV_EPILOGUE_SCALE     = 7,
+    MMV_EPILOGUE_SCALE_ADD = 8,
+    MMV_EPILOGUE_RELU_SQR  = 9,
 };
 
 static mmv_epilogue_kind mmv_epilogue_kind_of(const ggml_cuda_mm_epilogue & epi) {
+    if (epi.out_scale != nullptr) {
+        return epi.bias != nullptr ? MMV_EPILOGUE_SCALE_ADD : MMV_EPILOGUE_SCALE;
+    }
+    if (epi.relu_sqr) {
+        return MMV_EPILOGUE_RELU_SQR;
+    }
+    if (epi.conv_w != nullptr && epi.conv_rows != 0) {
+        return MMV_EPILOGUE_CONV_PART;
+    }
     return epi.conv_w != nullptr ? MMV_EPILOGUE_CONV : epi.out_mul != nullptr ? MMV_EPILOGUE_GATE :
            epi.chan_weight != nullptr ? MMV_EPILOGUE_WEIGHT : epi.sum_src != nullptr ? MMV_EPILOGUE_SUM :
            epi.bias != nullptr ? MMV_EPILOGUE_BIAS : MMV_EPILOGUE_NONE;
 }
 
+// each kind is one more variant of the kernel, so keep the rare ones to the types that models use for such matrices
+static constexpr bool mmv_more_epilogues(ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0;
+}
+
+bool ggml_cuda_mmvq_more_epilogues(ggml_type type) {
+    return mmv_more_epilogues(type);
+}
+
 struct mmv_epilogue_inputs {
-    float m;              // expert weight or gate factor
+    float m;              // expert weight, gate factor or bias
+    float f;              // scale
     float w0, w1, w2, w3; // conv kernel
     float x0, x1, x2;     // conv state
 };
@@ -699,6 +733,11 @@ static __device__ __forceinline__ void mmv_fusion_epilogue_load(
         in.m = epi.out_mul[row];
     } else if constexpr (kind == MMV_EPILOGUE_BIAS) {
         in.m = epi.bias[row];
+    } else if constexpr (kind == MMV_EPILOGUE_SCALE || kind == MMV_EPILOGUE_SCALE_ADD) {
+        in.f = epi.out_scale[row];
+        if constexpr (kind == MMV_EPILOGUE_SCALE_ADD) {
+            in.m = epi.bias[row];
+        }
     } else if constexpr (kind == MMV_EPILOGUE_SUM) {
         // as the fused add kernel folds its operands
         float sum = epi.sum_src[row];
@@ -707,7 +746,10 @@ static __device__ __forceinline__ void mmv_fusion_epilogue_load(
             sum = sum + epi.sum_src[k * epi.sum_stride + row];
         }
         in.m = sum;
-    } else if constexpr (kind == MMV_EPILOGUE_CONV) {
+    } else if constexpr (kind == MMV_EPILOGUE_CONV || kind == MMV_EPILOGUE_CONV_PART) {
+        if (kind == MMV_EPILOGUE_CONV_PART && row >= epi.conv_rows) {
+            return;
+        }
         const float * w = epi.conv_w + 4 * row;
         const float * s = epi.conv_state + (epi.conv_ids != nullptr ? (int64_t) epi.conv_ids[0] * epi.conv_row_stride : 0) + 3 * row;
         in.w0 = w[0];
@@ -730,7 +772,19 @@ static __device__ __forceinline__ float mmv_fusion_epilogue(
         result = (1.0f / (1.0f + expf(-result))) * in.m;
     } else if constexpr (kind == MMV_EPILOGUE_BIAS || kind == MMV_EPILOGUE_SUM) {
         result += in.m;
-    } else if constexpr (kind == MMV_EPILOGUE_CONV) {
+    } else if constexpr (kind == MMV_EPILOGUE_SCALE || kind == MMV_EPILOGUE_SCALE_ADD) {
+        // not contracted with the add: the two kernels round in between
+        result = __fmul_rn(result, in.f);
+        if constexpr (kind == MMV_EPILOGUE_SCALE_ADD) {
+            result = in.m + result;
+        }
+    } else if constexpr (kind == MMV_EPILOGUE_RELU_SQR) {
+        const float r = fmaxf(result, 0.0f);
+        result = r * r;
+    } else if constexpr (kind == MMV_EPILOGUE_CONV || kind == MMV_EPILOGUE_CONV_PART) {
+        if (kind == MMV_EPILOGUE_CONV_PART && row >= epi.conv_rows) {
+            return result;
+        }
         const float x3 = result;
         const float bv = 0.0f;
         float sumf = 0.0f;
@@ -1009,6 +1063,12 @@ static __global__ void mul_mat_vec_q(
                 if constexpr (epilogue != MMV_EPILOGUE_NONE) {
                     result = mmv_fusion_epilogue<epilogue>(fusion.epi, epi_in, result, row0 + i);
                 }
+                if constexpr (epilogue == MMV_EPILOGUE_CONV_PART) {
+                    if (row0 + i < fusion.epi.conv_rows) {
+                        fusion.epi.conv_out[row0 + i] = result;
+                        continue;
+                    }
+                }
                 dst[j*stride_col_dst + i] = result;
             }
         }
@@ -1163,6 +1223,16 @@ static void mul_mat_vec_q_switch_fusion(
                      channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                      sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
             };
+            if constexpr (mmv_more_epilogues(type)) {
+                switch (kind) {
+                    case MMV_EPILOGUE_CONV_PART: launch(std::integral_constant<int, MMV_EPILOGUE_CONV_PART>{}); return;
+                    case MMV_EPILOGUE_SCALE:     launch(std::integral_constant<int, MMV_EPILOGUE_SCALE>{});     return;
+                    case MMV_EPILOGUE_SCALE_ADD: launch(std::integral_constant<int, MMV_EPILOGUE_SCALE_ADD>{}); return;
+                    case MMV_EPILOGUE_RELU_SQR:  launch(std::integral_constant<int, MMV_EPILOGUE_RELU_SQR>{});  return;
+                    default: break;
+                }
+            }
+            GGML_ASSERT(kind <= MMV_EPILOGUE_SUM && "epilogue planned for a type without it");
             switch (kind) {
                 case MMV_EPILOGUE_WEIGHT: launch(std::integral_constant<int, MMV_EPILOGUE_WEIGHT>{}); break;
                 case MMV_EPILOGUE_GATE:   launch(std::integral_constant<int, MMV_EPILOGUE_GATE>{});   break;
@@ -1368,6 +1438,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 rows_override_name = "Q5_K";
             } else if constexpr (type == GGML_TYPE_Q6_K) {
                 rows_override = use_small_k ? 0 : !ids ? get_q6_k_ncols1_rows_override() : get_q6_k_ids_ncols1_rows_override();
+                if (!use_small_k && !ids && !has_fusion && nrows_x >= get_q6_k_ncols1_rows4_min()) {
+                    rows_override = 4;
+                }
                 rows_override_name = "Q6_K";
             } else if constexpr (type == GGML_TYPE_Q8_0) {
                 rows_override = !ids && !has_fusion && !use_small_k ? get_q8_0_ncols1_rows_override() : 0;
@@ -1983,6 +2056,113 @@ void ggml_cuda_mul_mat_vec_q(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+}
+
+// dst = bias + W*x for Q6_K rows of n_super super blocks. A block of four warps does 32 rows, each warp eight of them.
+// All blocks quantize the short x themselves. The 32 results are one q8_1 block.
+// Same arithmetic and order of the sums as quantize_q8_1 and mul_mat_vec_q.
+template <int n_super, bool do_q8_1>
+__launch_bounds__(128, 1)
+static __global__ void mul_mat_vec_q6_K_narrow(
+        const void * GGML_CUDA_RESTRICT vw, const float * x, const float * bias, float * dst, void * q8_1) {
+    constexpr int rows = QK8_1/4; // per warp
+    static_assert(QI6_K == QK8_1, "a warp covers one super block");
+
+    __shared__ block_q8_1 y[n_super*(QK_K/QK8_1)];
+    __shared__ float      res[QK8_1];
+
+    const int warp = threadIdx.y;
+    const int tid  = threadIdx.x;
+
+    const auto quantize = [&](const float xi, block_q8_1 & b, const bool with_sum) {
+        float sum = 0.0f;
+        if (with_sum) {
+            sum = warp_reduce_sum<QK8_1>(xi);
+        }
+        const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+        b.qs[tid] = q;
+        if (tid == 0) {
+            b.ds = make_half2(d, sum);
+        }
+    };
+
+    for (int b = warp; b < n_super*(QK_K/QK8_1); b += 4) {
+        quantize(x[b*QK8_1 + tid], y[b], false);
+    }
+    __syncthreads();
+
+    const int r0   = warp*rows;
+    const int row0 = blockIdx.x*QK8_1 + r0;
+
+    const float bias_i = tid < rows ? bias[row0 + tid] : 0.0f;
+
+    float tmp[rows] = {0.0f};
+#pragma unroll
+    for (int k = 0; k < n_super; ++k) {
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+            tmp[i] += vec_dot_q6_K_q8_1(vw, &y[k*(QK_K/QK8_1)], (row0 + i)*n_super + k, tid);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        const float sum = warp_reduce_sum<QK8_1>(tmp[i]);
+        if (tid == i) {
+            const float result = sum + bias_i;
+            dst[row0 + i] = result;
+            if constexpr (do_q8_1) {
+                res[r0 + i] = result;
+            }
+        }
+    }
+    if constexpr (do_q8_1) {
+        __syncthreads();
+        if (warp == 0) {
+            quantize(res[tid], ((block_q8_1 *) q8_1)[blockIdx.x], true);
+        }
+    }
+}
+
+bool ggml_cuda_can_mul_mat_vec_q_narrow(const ggml_tensor * mm) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    return mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q6_K && (w->ne[0] == QK_K || w->ne[0] == 2*QK_K) &&
+           w->ne[1] % QK8_1 == 0 && w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && mm->type == GGML_TYPE_F32 &&
+           x->type == GGML_TYPE_F32 && ggml_nelements(x) == w->ne[0] && ggml_is_contiguous(x) &&
+           ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == QK8_1;
+}
+
+void ggml_cuda_mul_mat_vec_q_narrow(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm, const ggml_tensor * bias, ggml_tensor * dst, const ggml_tensor * q8_1_tensor) {
+    const ggml_tensor * w = mm->src[0];
+    const float * x_d   = (const float *) mm->src[1]->data;
+    const float * bias_d = (const float *) bias->data;
+    float *       dst_d = (float *) dst->data;
+
+    ggml_cuda_graph_fusion * gfu = ctx.graph_fusion;
+    void * q8_1_d = nullptr;
+    if (q8_1_tensor != nullptr && gfu != nullptr && gfu->q8_1_active && ctx.curr_stream_no == 0) {
+        q8_1_d = gfu->q8_1_claim_fresh(q8_1_tensor);
+    }
+    const ggml_cuda_kernel_launch_params launch_params(dim3(w->ne[1]/QK8_1, 1, 1), dim3(QK8_1, 4, 1), 0, ctx.stream());
+    const auto launch = [&](auto n_super_c, auto q8_1_c) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q6_K_narrow<decltype(n_super_c)::value, decltype(q8_1_c)::value>, launch_params,
+                w->data, x_d, bias_d, dst_d, q8_1_d);
+    };
+    const auto launch_k = [&](auto q8_1_c) {
+        if (w->ne[0] == QK_K) {
+            launch(std::integral_constant<int, 1>{}, q8_1_c);
+        } else {
+            launch(std::integral_constant<int, 2>{}, q8_1_c);
+        }
+    };
+    if (q8_1_d != nullptr) {
+        launch_k(std::true_type{});
+    } else {
+        launch_k(std::false_type{});
+    }
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

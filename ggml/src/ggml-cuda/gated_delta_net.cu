@@ -424,6 +424,117 @@ gated_delta_net_seg_cuda(const float * q,
     }
 }
 
+// One token of a delta product layer (ggml_cuda_gdn_step): gated_delta_net_seg_cuda with the nodes between the projections
+// and the op folded in. Same arithmetic as their kernels: rms_norm_f32 and scale_f32 for q and k (a warp sums up 32 values
+// per warp of the norm kernel), softplus, sigmoid and the element-wise ops.
+template <int S_k>
+__global__ void __launch_bounds__(128, 2)
+gated_delta_net_step_cuda(const ggml_cuda_gdn_step in,
+                          const float *   curr_state,
+                          const int32_t * state_ids,
+                          int64_t         state_row_stride,
+                          float *         dst,
+                          float *         state,
+                          int             S_v,
+                          int             H,
+                          int             steps,
+                          int             heads_k,
+                          const uint3     qk_magic,
+                          bool            interleaved,
+                          float           scale) {
+    constexpr int cols_per_warp = 4;
+    constexpr int lanes         = 32/cols_per_warp;
+    constexpr int rows          = S_k/lanes;
+    static_assert(S_k == 64 || S_k == 128, "the sum in rms_scale is written for two or four warps of the norm kernel");
+
+    const int tid   = threadIdx.x;
+    const int h_idx = blockIdx.x;
+    const int lane  = tid % lanes;
+    const int col   = (blockIdx.z*blockDim.y + threadIdx.y)*cols_per_warp + tid/lanes;
+    const int h_k   = interleaved ? fastdiv(h_idx, qk_magic) : fastmodulo(h_idx, qk_magic);
+
+    const auto load = [&](float * reg, const float * row) {
+        const float4 * p = (const float4 *) row + lane*(rows/4);
+#pragma unroll
+        for (int r = 0; r < rows/4; r++) {
+            const float4 x = p[r];
+            reg[4*r + 0] = x.x;
+            reg[4*r + 1] = x.y;
+            reg[4*r + 2] = x.z;
+            reg[4*r + 3] = x.w;
+        }
+    };
+    const auto rms_scale = [&](const float * row, const float eps) {
+        float sums[S_k/32];
+#pragma unroll
+        for (int i = 0; i < S_k/32; i++) {
+            const float x = row[32*i + tid];
+            sums[i] = warp_reduce_sum<32>(x*x);
+        }
+        const float sum = S_k == 64 ? sums[0] + sums[1] : (sums[0] + sums[2 % (S_k/32)]) + (sums[1] + sums[3 % (S_k/32)]);
+        return rsqrtf(sum / S_k + eps);
+    };
+
+    ggml_cuda_pdl_sync();
+
+    const int64_t col_offset = ((int64_t) h_idx*S_v + col)*S_k;
+    float s_shard[rows];
+    load(s_shard, curr_state + (state_ids != nullptr ? (int64_t) state_ids[0]*state_row_stride : 0) + col_offset);
+
+    const float * k_t = in.k + (int64_t) h_k*S_k;
+    const float * v_t = in.v + (int64_t) h_idx*S_v + col;
+    for (int t = 0; t < steps; t++) {
+        const float beta_val = 1.0f / (1.0f + expf(-in.beta[t*H + h_idx]));
+
+        const float k_rms = rms_scale(k_t, in.k_eps);
+        float k_reg[rows];
+        load(k_reg, k_t);
+#pragma unroll
+        for (int r = 0; r < rows; r++) {
+            k_reg[r] = __fmul_rn(in.k_scale, __fmul_rn(k_rms, k_reg[r]));
+        }
+
+        float g_val = 1.0f; // later steps have a decay of exp(0)
+        if (t == 0) {
+            const float x = in.g[h_idx] + in.g_bias[h_idx];
+            g_val = expf(__fmul_rn((x > 20.0f) ? x : logf(1.0f + expf(x)), in.g_a[h_idx]));
+        }
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows; r++) {
+            s_shard[r] = g_val*s_shard[r];
+            kv_shard  += s_shard[r]*k_reg[r];
+        }
+        const float delta = (*v_t - warp_reduce_sum<lanes>(kv_shard))*beta_val;
+#pragma unroll
+        for (int r = 0; r < rows; r++) {
+            s_shard[r] += k_reg[r]*delta;
+        }
+        k_t += (int64_t) heads_k*S_k;
+        v_t += (int64_t) H*S_v;
+    }
+
+    const float * q     = in.q + (int64_t) h_k*S_k;
+    const float   q_rms = rms_scale(q, in.q_eps);
+    float q_reg[rows];
+    load(q_reg, q);
+    float attn = 0.0f;
+#pragma unroll
+    for (int r = 0; r < rows; r++) {
+        attn += s_shard[r]*__fmul_rn(in.q_scale, __fmul_rn(q_rms, q_reg[r]));
+    }
+    attn = warp_reduce_sum<lanes>(attn);
+    if (lane == 0) {
+        dst[((int64_t) (steps - 1)*H + h_idx)*S_v + col] = attn*scale;
+    }
+
+    float4 * out = (float4 *) (state + col_offset) + lane*(rows/4);
+#pragma unroll
+    for (int r = 0; r < rows/4; r++) {
+        out[r] = make_float4(s_shard[4*r + 0], s_shard[4*r + 1], s_shard[4*r + 2], s_shard[4*r + 3]);
+    }
+}
+
 // GGML_CUDA_GDN_SEGMENTS=0: one column per warp for square states
 static bool gdn_segments_enabled() {
     static const bool enabled = [] {
@@ -604,6 +715,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const int  out_stride  = std::max(1, ggml_get_op_params_i32(dst, 1));
     const bool interleaved = ggml_get_op_params_i32(dst, 2) != 0;
+
+    // the plan checked shapes and layouts
+    if (const ggml_cuda_gdn_step * step = ggml_cuda_graph_fusion_gdn_step(ctx, dst)) {
+        const auto launch_step = [&](auto s_k_c) {
+            const ggml_cuda_kernel_launch_params launch_params(dim3(H, 1, S_v/16), dim3(32, 4, 1), 0, stream);
+            ggml_cuda_kernel_launch(gated_delta_net_step_cuda<decltype(s_k_c)::value>, launch_params, *step, s_d, state_ids, state_row_stride,
+                dst_d, state_d, (int) S_v, (int) H, (int) n_tokens, (int) neqk1, init_fastdiv_values(interleaved ? H/neqk1 : neqk1), interleaved, scale);
+        };
+        if (S_k == 64) {
+            launch_step(std::integral_constant<int, 64>{});
+        } else {
+            launch_step(std::integral_constant<int, 128>{});
+        }
+        return;
+    }
     const auto aligned    = [](std::initializer_list<const float *> ptrs, std::initializer_list<int64_t> strides) {
         return std::all_of(ptrs.begin(), ptrs.end(), [](const float * p) { return (uintptr_t) p % sizeof(float4) == 0; }) &&
                std::all_of(strides.begin(), strides.end(), [](int64_t s) { return s % 4 == 0; });

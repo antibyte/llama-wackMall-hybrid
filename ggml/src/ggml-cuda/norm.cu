@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "graph-fusion.cuh"
+#include "unary.cuh"
 #include <cstdint>
 #include <type_traits>
 
@@ -157,19 +158,28 @@ static __global__ void rms_norm_f32(const float * x,
 }
 
 // Rows y = rms_norm(x) * w of a decode batch with the work around them that the plan folds in (ggml_cuda_norm_row):
-// x = a + b written to sum first, q8_1 copy of y. Same arithmetic as k_bin_bcast add, rms_norm_f32 and quantize_q8_1.
+// x = a + b written to sum first, x = a * silu(gate), y + shift, q8_1 copy of y. Same arithmetic as k_bin_bcast add,
+// unary_gated_op_kernel, rms_norm_f32 and quantize_q8_1.
 // ncols and block_size are multiples of 32, so every warp holds whole q8_1 blocks and runs the loops as one.
 // The second pass starts after the block barrier: y may lie on a or b.
-template <int block_size, bool do_add, bool do_q8_1>
+// do_split: one row, every block computes the same sum and writes its own block_size columns (no output on an input then).
+template <int block_size, bool do_add, bool do_q8_1, bool do_gate = false, bool do_shift = false, bool do_split = false>
 static __global__ void rms_norm_row_f32(const float * x, const float * add_b, float * sum, const float * w, float * dst,
-                                        void * q8_1, const int ncols, const int nrows_w, const float eps) {
+                                        void * q8_1, const int ncols, const int nrows_w, const float eps,
+                                        const float * gate, const float * shift) {
     ggml_cuda_pdl_lc();
     const int tid = threadIdx.x;
-    const int row = blockIdx.x;
+    const int row = do_split ? 0 : blockIdx.x;
+
+    const int col0 = do_split ? blockIdx.x*block_size : 0;
+    const int col1 = do_split ? col0 + block_size : ncols;
 
     x   += (int64_t) row*ncols;
     dst += (int64_t) row*ncols;
     w   += (int64_t) (row % nrows_w)*ncols;
+    if constexpr (do_gate) {
+        gate += (int64_t) row*ncols;
+    }
 
     float tmp = 0.0f; // partial sum for thread in warp
 
@@ -178,7 +188,12 @@ static __global__ void rms_norm_row_f32(const float * x, const float * add_b, fl
         float xi = x[col];
         if constexpr (do_add) {
             xi = xi + add_b[col];
-            sum[col] = xi;
+            if (!do_split || col - tid == col0) {
+                sum[col] = xi;
+            }
+        }
+        if constexpr (do_gate) {
+            xi = __fmul_rn(ggml_cuda_op_silu_single(gate[col]), xi);
         }
         tmp += xi * xi;
     }
@@ -190,8 +205,15 @@ static __global__ void rms_norm_row_f32(const float * x, const float * add_b, fl
     const float scale = rsqrtf(mean + eps);
 
     const float * xs = do_add ? sum : x;
-    for (int col = tid; col < ncols; col += block_size) {
-        const float yi = scale * xs[col] * w[col];
+    for (int col = col0 + tid; col < col1; col += block_size) {
+        float yi;
+        if constexpr (do_gate) {
+            yi = scale * __fmul_rn(ggml_cuda_op_silu_single(gate[col]), xs[col]) * w[col];
+        } else if constexpr (do_shift) {
+            yi = scale * xs[col] * w[col] + shift[col];
+        } else {
+            yi = scale * xs[col] * w[col];
+        }
         dst[col] = yi;
         if constexpr (do_q8_1) {
             block_q8_1 * y = (block_q8_1 *) q8_1 + (int64_t) row*(ncols / QK8_1);
@@ -210,7 +232,116 @@ static __global__ void rms_norm_row_f32(const float * x, const float * add_b, fl
             }
         }
     }
-    GGML_UNUSED_VARS(add_b, sum, q8_1);
+    GGML_UNUSED_VARS(add_b, sum, q8_1, gate, shift);
+}
+
+// GGML_CUDA_NORM_SPLIT=1 (default 0): number of blocks for one row of ncols values, 1 if an output lies on an input
+static int rms_norm_row_split(const float * x, const float * add_b, const float * sum, const float * dst, const int ncols) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_NORM_SPLIT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const auto overlap = [ncols](const float * a, const float * b) {
+        return a != nullptr && b != nullptr && a < b + ncols && b < a + ncols;
+    };
+    const bool ok = enabled && ncols >= 2048 && ncols % 1024 == 0 && !overlap(dst, x) && !overlap(dst, add_b) && !overlap(dst, sum) &&
+        !overlap(sum, x) && !overlap(sum, add_b);
+    return ok ? ncols/1024 : 1;
+}
+
+struct rms_norm_row_args {
+    const float *       x     = nullptr;
+    const float *       add_b = nullptr; // with sum: x + add_b goes to sum first
+    float *             sum   = nullptr;
+    const float *       gate  = nullptr; // not together with sum or shift
+    const float *       w     = nullptr;
+    const float *       shift = nullptr;
+    float *             dst   = nullptr;
+    const ggml_tensor * q8_1  = nullptr; // tensor at dst that later matvecs read
+    int                 ncols = 0;
+    int                 nrows = 1;
+    int                 nrows_w = 1;
+    float               eps   = 0.0f;
+};
+
+static void rms_norm_row(ggml_backend_cuda_context & ctx, const rms_norm_row_args & a) {
+    void *    q8_1_d = a.q8_1 != nullptr ? ctx.graph_fusion->q8_1_claim_fresh(a.q8_1) : nullptr;
+    const int nsplit = a.nrows == 1 && a.gate == nullptr ? rms_norm_row_split(a.x, a.sum != nullptr ? a.add_b : nullptr, a.sum, a.dst, a.ncols) : 1;
+
+    const auto launch = [&](auto block_c, auto add_c, auto q8_1_c, auto gate_c, auto shift_c, auto split_c) {
+        constexpr int block_size = decltype(block_c)::value;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(a.nrows*nsplit, 1, 1), dim3(block_size, 1, 1), 32 * sizeof(float), ctx.stream());
+        ggml_cuda_kernel_launch(
+            rms_norm_row_f32<block_size, decltype(add_c)::value, decltype(q8_1_c)::value, decltype(gate_c)::value, decltype(shift_c)::value, decltype(split_c)::value>,
+            launch_params, a.x, a.add_b, a.sum, a.w, a.dst, q8_1_d, a.ncols, a.nrows_w, a.eps, a.gate, a.shift);
+    };
+    const std::true_type  yes;
+    const std::false_type no;
+    const auto launch_size = [&](auto add_c, auto q8_1_c, auto gate_c, auto shift_c) {
+        if constexpr (!decltype(gate_c)::value) {
+            if (nsplit > 1) {
+                launch(std::integral_constant<int, 1024>{}, add_c, q8_1_c, gate_c, shift_c, yes);
+                return;
+            }
+        }
+        if (a.ncols < 1024) {
+            launch(std::integral_constant<int, 256>{}, add_c, q8_1_c, gate_c, shift_c, no);
+        } else {
+            launch(std::integral_constant<int, 1024>{}, add_c, q8_1_c, gate_c, shift_c, no);
+        }
+    };
+    const auto launch_q8_1 = [&](auto add_c, auto gate_c, auto shift_c) {
+        if (q8_1_d != nullptr) {
+            launch_size(add_c, yes, gate_c, shift_c);
+        } else {
+            launch_size(add_c, no, gate_c, shift_c);
+        }
+    };
+    const auto launch_add = [&](auto shift_c) {
+        if (a.sum != nullptr) {
+            launch_q8_1(yes, no, shift_c);
+        } else {
+            launch_q8_1(no, no, shift_c);
+        }
+    };
+    if (a.gate != nullptr) {
+        launch_q8_1(no, yes, no);
+    } else if (a.shift != nullptr) {
+        launch_add(yes);
+    } else {
+        launch_add(no);
+    }
+}
+
+// true if the plan folded work into this norm that is still to do (the add may have run with the node in front of it)
+static bool rms_norm_row_folded(ggml_backend_cuda_context & ctx, const ggml_cuda_norm_row * row, rms_norm_row_args & a) {
+    if (row == nullptr) {
+        return false;
+    }
+    if (row->sum != nullptr && !ctx.graph_fusion->ran_idx[row->add_idx]) {
+        a.x     = row->add_a;
+        a.add_b = row->add_b;
+        a.sum   = row->sum;
+    }
+    if (row->q8_1 != nullptr && ctx.graph_fusion->q8_1_active && ctx.curr_stream_no == 0) {
+        a.q8_1 = row->q8_1;
+    }
+    a.shift = row->shift;
+    return a.sum != nullptr || a.q8_1 != nullptr;
+}
+
+void ggml_cuda_op_rms_norm_gated(ggml_backend_cuda_context & ctx, const ggml_cuda_norm_gated & info) {
+    rms_norm_row_args a;
+    a.x       = info.x;
+    a.gate    = info.gate;
+    a.w       = info.w;
+    a.dst     = (float *) info.dst->data;
+    a.q8_1    = ctx.graph_fusion->q8_1_active && ctx.curr_stream_no == 0 ? info.q8_1 : nullptr;
+    a.ncols   = info.ncols;
+    a.nrows   = info.nrows;
+    a.nrows_w = info.nrows;
+    a.eps     = info.eps;
+    rms_norm_row(ctx, a);
 }
 
 template <int block_size>
@@ -668,46 +799,18 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t ne03 = rms_norm_src->ne[3];
 
     // one row with folded work around the norm, see ggml_cuda_graph_fusion_plan
-    const ggml_cuda_norm_row * row = ggml_cuda_graph_fusion_norm(ctx, dst);
-    if (row != nullptr) {
-        ggml_cuda_graph_fusion * gfu = ctx.graph_fusion;
-        // the add may have run with the node in front of it
-        const bool do_add  = row->sum != nullptr && !gfu->ran_idx[row->add_idx];
-        const bool do_q8_1 = row->q8_1 != nullptr && gfu->q8_1_active && ctx.curr_stream_no == 0;
-        const int  nrows   = (int) (ne01*ne02*ne03);
-        if (do_add || do_q8_1) {
-            void * q8_1_d = nullptr;
-            if (do_q8_1) {
-                const ggml_tensor * t = row->q8_1;
-                const int64_t key[8] = { (int64_t) (uintptr_t) dst_d, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
-                                         (int64_t) (t->nb[1] / sizeof(float)), (int64_t) (t->nb[2] / sizeof(float)), (int64_t) (t->nb[3] / sizeof(float)) };
-                ggml_cuda_q8_1_slot & slot = gfu->q8_1_claim(key, (const char *) dst_d, (const char *) dst_d + nrows*ne00*sizeof(float));
-                slot.fresh = true;
-                q8_1_d     = slot.buf;
-            }
-            const float * x_d = do_add ? row->add_a : src0_d;
-            const dim3 block_dims(ne00 < 1024 ? 256 : 1024, 1, 1);
-            const ggml_cuda_kernel_launch_params launch_params =
-                ggml_cuda_kernel_launch_params{dim3(nrows, 1, 1), block_dims, 32 * sizeof(float), stream};
-            const int nrows_w = (int) mul_src->ne[1];
-            const auto launch = [&](auto add_c, auto q8_1_c) {
-                if (ne00 < 1024) {
-                    ggml_cuda_kernel_launch(rms_norm_row_f32<256, decltype(add_c)::value, decltype(q8_1_c)::value>, launch_params,
-                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, nrows_w, eps);
-                } else {
-                    ggml_cuda_kernel_launch(rms_norm_row_f32<1024, decltype(add_c)::value, decltype(q8_1_c)::value>, launch_params,
-                        x_d, row->add_b, row->sum, mul_d, dst_d, q8_1_d, (int) ne00, nrows_w, eps);
-                }
-            };
-            if (do_add && do_q8_1) {
-                launch(std::true_type{}, std::true_type{});
-            } else if (do_add) {
-                launch(std::true_type{}, std::false_type{});
-            } else {
-                launch(std::false_type{}, std::true_type{});
-            }
-            return;
-        }
+    rms_norm_row_args a;
+    a.x       = src0_d;
+    a.w       = mul_d;
+    a.dst     = dst_d;
+    a.ncols   = (int) ne00;
+    a.nrows   = (int) (ne01*ne02*ne03);
+    a.nrows_w = (int) mul_src->ne[1];
+    a.eps     = eps;
+    if (rms_norm_row_folded(ctx, ggml_cuda_graph_fusion_norm(ctx, dst), a)) {
+        GGML_ASSERT(a.shift == nullptr && "a norm planned with a shift must run together with its add");
+        rms_norm_row(ctx, a);
+        return;
     }
 
     const size_t ts0 = ggml_type_size(rms_norm_src->type);
@@ -775,6 +878,21 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 
     float *      dst_d  = (float *) add_tensor->data;
     cudaStream_t stream = ctx.stream();
+
+    // one row with more work folded in, see ggml_cuda_graph_fusion_plan
+    const ggml_cuda_norm_row * row = ggml_cuda_graph_fusion_norm(ctx, dst);
+    if (row != nullptr && row->shift != nullptr) {
+        rms_norm_row_args a;
+        a.x     = src0_d;
+        a.w     = mul_d;
+        a.dst   = dst_d;
+        a.ncols = (int) rms_norm_src->ne[0];
+        a.eps   = eps;
+        if (rms_norm_row_folded(ctx, row, a)) {
+            rms_norm_row(ctx, a);
+            return;
+        }
+    }
 
     GGML_ASSERT(rms_norm_src->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);

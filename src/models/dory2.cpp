@@ -165,12 +165,13 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
                 l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", p), {n_head*n_embd_head_k, n_embd}, 0);
                 break;
             default:
-                l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", p), {n_embd, kd}, 0);
-                l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", p), {n_embd, m*kd}, 0);
+                // the order in memory, see join_projections()
                 l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", p), {n_embd, m*vd}, 0);
-                l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", p), {n_embd, vd}, 0);
-                l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", p), {n_embd, hv}, 0);
+                l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", p), {n_embd, m*kd}, 0);
+                l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", p), {n_embd, kd}, 0);
                 l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", p), {n_embd, m*hv}, 0);
+                l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", p), {n_embd, hv}, 0);
+                l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", p), {n_embd, vd}, 0);
                 l.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN,           p), {hv}, 0);
                 l.ssm_dt_b   = create_tensor(tn(LLM_TENSOR_SSM_DT,       "bias",   p), {hv}, 0);
                 l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", p), {hparams.ssm_d_conv, m*vd + (m + 1)*kd}, 0);
@@ -197,11 +198,65 @@ bool llama_model_dory2::load_tensors(llama_model_loader & ml) {
     if (!llama_model_base::load_tensors(ml)) {
         return false;
     }
-    const char * env = getenv("LLAMA_DORY2_STATIC_COND");
-    if (!ml.no_alloc && (!env || atoi(env) != 0)) {
+    const auto enabled = [](const char * name) {
+        const char * env = getenv(name);
+        return !env || atoi(env) != 0;
+    };
+    if (!ml.no_alloc && enabled("LLAMA_DORY2_STATIC_COND")) {
         build_static_values();
     }
+    if (!ml.no_alloc && enabled("LLAMA_DORY2_JOIN_ROWS")) {
+        join_projections();
+    }
     return true;
+}
+
+void llama_model_dory2::join_projections() {
+    joined.assign(pattern.size(), {});
+    joined_ctx.reset(ggml_init({ggml_tensor_overhead()*2*pattern.size(), nullptr, true}));
+
+    // no copy: the result shows the memory of the parts
+    const auto join = [&](std::initializer_list<ggml_tensor *> parts) -> ggml_tensor * {
+        const ggml_tensor * first = *parts.begin();
+        ggml_backend_buffer_type_t buft = first->buffer ? ggml_backend_buffer_get_type(first->buffer) : nullptr;
+        ggml_backend_dev_t         dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        // other buffer types may keep the rows in a layout of their own
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || buft != ggml_backend_dev_buffer_type(dev)) {
+            return nullptr;
+        }
+        const char * end  = (const char *) first->data;
+        int64_t      rows = 0;
+        for (const ggml_tensor * t : parts) {
+            if (t->buffer != first->buffer || t->type != first->type || t->ne[0] != first->ne[0] || t->data != end ||
+                    ggml_n_dims(t) > 2 || !ggml_is_contiguous(t)) {
+                return nullptr;
+            }
+            end  += ggml_nbytes(t);
+            rows += t->ne[1];
+        }
+        ggml_tensor * res = ggml_new_tensor_2d(joined_ctx.get(), first->type, first->ne[0], rows);
+        ggml_format_name(res, "%s (joined)", first->name);
+        return ggml_backend_tensor_alloc(first->buffer, res, first->data) == GGML_STATUS_SUCCESS ? res : nullptr;
+    };
+
+    size_t n_joined = 0;
+    for (size_t il = 0; il < physical.size(); ++il) {
+        const uint32_t p = physical[il];
+        const auto   & l = layers[il];
+        if (pattern[p] == '-' || joined[p].qkv) {
+            continue;
+        }
+        if (pattern[p] == '*') {
+            if (l.wq && l.wk && l.wv && !l.wq_b && !l.wk_b && !l.wv_b) {
+                joined[p].qkv = join({l.wq, l.wk, l.wv});
+            }
+        } else {
+            joined[p].qkv = join({l.wv, l.wk, l.wq});
+            joined[p].all = join({l.wv, l.wk, l.wq, l.ssm_beta, l.ssm_alpha, l.wg});
+        }
+        n_joined += joined[p].qkv != nullptr;
+    }
+    LLAMA_LOG_INFO("%s: projections of %zu layers joined\n", __func__, n_joined);
 }
 
 // The conditions do not depend on the tokens. In the graph they take ten small ops per layer, so compute them here.
@@ -488,7 +543,11 @@ ggml_tensor * llama_model_dory2::graph::build_layer(
                     LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             break;
         case '*': {
-            auto [q, k, v] = build_qkv(l, cur, hparams.n_embd_head_k(il), hparams.n_head(il), hparams.n_head_kv(il), il);
+            llama_layer l_qkv = l;
+            if (!model.joined.empty() && loras->empty()) {
+                l_qkv.wqkv = model.joined[model.physical[il]].qkv;
+            }
+            auto [q, k, v] = build_qkv(l_qkv, cur, hparams.n_embd_head_k(il), hparams.n_head(il), hparams.n_head_kv(il), il);
             cur = build_attn(inp->get_attn(), l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr,
                     1.0f/sqrtf(float(hparams.n_embd_head_k(il))), (int) model.cache_layer[il]);
         } break;
@@ -526,9 +585,30 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     ggml_tensor * r_all = inp->mctx->get_r_l(il);
     ggml_tensor * s_all = inp->mctx->get_s_l(il);
 
-    ggml_tensor * mixed = ggml_concat(ctx0, build_lora_mm(l.wv, cur), build_lora_mm(l.wk, cur), 0);
-    mixed = ggml_concat(ctx0, mixed, build_lora_mm(l.wq, cur), 0);
-    mixed = ggml_reshape_3d(ctx0, mixed, channels, t, s);
+    // One token takes all projections from one product. In a batch the rows of a part do not lie together, only the conv
+    // can read them that way.
+    const llama_model_dory2::joined_rows joined =
+        !model.joined.empty() && loras->empty() ? model.joined[model.physical[il]] : llama_model_dory2::joined_rows();
+    ggml_tensor * all = joined.all && t*s == 1 ? ggml_mul_mat(ctx0, joined.all, cur) : nullptr;
+    int64_t all_rows  = channels;
+    const auto project = [&](ggml_tensor * w) {
+        if (!all) {
+            return build_lora_mm(w, cur);
+        }
+        ggml_tensor * res = ggml_view_2d(ctx0, all, w->ne[1], 1, all->nb[1], all_rows*all->nb[0]);
+        all_rows += w->ne[1];
+        return res;
+    };
+
+    ggml_tensor * mixed;
+    if (all || joined.qkv) {
+        mixed = all ? all : ggml_mul_mat(ctx0, joined.qkv, cur);
+        mixed = ggml_view_3d(ctx0, mixed, channels, t, s, mixed->nb[1], t*mixed->nb[1], 0);
+    } else {
+        mixed = ggml_concat(ctx0, build_lora_mm(l.wv, cur), build_lora_mm(l.wk, cur), 0);
+        mixed = ggml_concat(ctx0, mixed, build_lora_mm(l.wq, cur), 0);
+        mixed = ggml_reshape_3d(ctx0, mixed, channels, t, s);
+    }
 
     ggml_tensor * conv = build_conv_state(inp, r_all, mixed, hparams.ssm_d_conv, channels, il);
     conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -547,9 +627,9 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     ggml_tensor * k = l2_norm(part(m*vd,        sk, hk, m));
     ggml_tensor * q = l2_norm(part(m*(vd + kd), sk, hk, 1));
 
-    ggml_tensor * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, cur));
+    ggml_tensor * beta = ggml_sigmoid(ctx0, project(l.ssm_beta));
 
-    ggml_tensor * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, cur), l.ssm_dt_b));
+    ggml_tensor * g = ggml_softplus(ctx0, ggml_add(ctx0, project(l.ssm_alpha), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
 
     // a token is m delta-net steps: the first one decays the state, the last one reads it
@@ -572,7 +652,7 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
 
     out = ggml_view_3d(ctx0, out, sv, hv, t*s, out->nb[1], m*out->nb[2], (m - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, vd, t*s);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, cur)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, project(l.wg)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, vd/hk, hk, t*s), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, vd, t*s), l.ssm_norm);
 

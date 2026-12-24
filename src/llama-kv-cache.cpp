@@ -1669,6 +1669,10 @@ uint32_t llama_kv_cache::get_n_stream() const {
 bool llama_kv_cache::get_has_shift() const {
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
+        // this runs before every decode call, do not look at all cells without need
+        if (!cells.get_has_shift()) {
+            continue;
+        }
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.is_empty(i) && cells.get_shift(i) != 0) {
                 return true;
