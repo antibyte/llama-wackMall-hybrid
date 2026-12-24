@@ -96,6 +96,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_nanbeige(params);
         case LLM_ARCH_DORY:
             return new llama_model_dory(params);
+        case LLM_ARCH_DORY2:
+            return new llama_model_dory2(params);
         case LLM_ARCH_QWEN:
             return new llama_model_qwen(params);
         case LLM_ARCH_QWEN2:
@@ -2499,7 +2501,8 @@ void llama_model::print_info() const {
                 arch == LLM_ARCH_SENSENOVA_LOOP ||
                 arch == LLM_ARCH_NEMOTRON_H ||
                 arch == LLM_ARCH_NEMOTRON_H_MOE ||
-                arch == LLM_ARCH_NEMOCHONK) {
+                arch == LLM_ARCH_NEMOCHONK ||
+                arch == LLM_ARCH_DORY2) {
             LLAMA_LOG_INFO("%s: ssm_d_conv            = %u\n",     __func__, hparams.ssm_d_conv);
             LLAMA_LOG_INFO("%s: ssm_d_inner           = %u\n",     __func__, hparams.ssm_d_inner);
             LLAMA_LOG_INFO("%s: ssm_d_state           = %u\n",     __func__, hparams.ssm_d_state);
@@ -2783,6 +2786,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                         filter_recr = [&](uint32_t il) {
                             return il < hparams.n_layer() && hparams.is_recr(il);
+                        };
+                    }
+
+                    if (arch == LLM_ARCH_DORY2) {
+                        // MLP layers have no memory. last_loop keeps one KV slot per physical layer.
+                        filter_attn = [&](uint32_t il) {
+                            return hparams.n_head_kv(il) > 0 && static_cast<const llama_model_dory2 &>(*this).cache_layer[il] == il;
+                        };
+                        filter_recr = [&](uint32_t il) {
+                            return hparams.is_recr(il);
                         };
                     }
 
@@ -3189,6 +3202,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_DORY2:
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_INKLING2:
             return LLAMA_ROPE_TYPE_NONE;

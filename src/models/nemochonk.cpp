@@ -371,6 +371,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_attn_linear(llm_graph_input_rs
 
     const int64_t channels = h*(d + r*(d + v));
 
+    gdn_out_stride = r; // the last step of a token reads the state
+
     GGML_ASSERT(ubatch.equal_seqs() && (int64_t) ubatch.n_seq_tokens*s == n_tokens);
 
     // t tokens per sequence: conv_in(qkv) puts the convolution history in front, attn(q, k, v, g, b) is the delta net
@@ -407,13 +409,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_attn_linear(llm_graph_input_rs
         q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
         g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, t*s), 0, r - 1, 0, 0);
 
-        // the delta-net op expects a square state
-        value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
-
         ggml_tensor * out = attn(
                 ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
                 ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-                ggml_reshape_4d(ctx0, value, d, h, t*r, s),
+                ggml_cont_4d   (ctx0, value, v, h, t*r, s),
                 ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
                 ggml_reshape_4d(ctx0, beta,  1, h, t*r, s));
 
@@ -429,7 +428,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_attn_linear(llm_graph_input_rs
     ggml_tensor * r_all = inp->mctx->get_r_l(il);
     ggml_tensor * s_all = inp->mctx->get_s_l(il);
 
-    ggml_tensor * state = ggml_reshape_4d(ctx0, build_rs(inp, s_all, hparams.n_embd_s(), s), d, d, h, s);
+    ggml_tensor * state = ggml_reshape_4d(ctx0, build_rs(inp, s_all, hparams.n_embd_s(), s), d, v, h, s);
 
     // LLAMA_NEMOCHONK_GDP_CHUNK=N (default 0 = off): a prompt batch of one sequence runs this layer N tokens at a time
     // and hands both states on. The projections, the convolution and the padded steps take about 0.3 MiB per token.
@@ -469,7 +468,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_attn_linear(llm_graph_input_rs
                 },
                 [&](ggml_tensor * q, ggml_tensor * k, ggml_tensor * value, ggml_tensor * g, ggml_tensor * b) {
                     auto res_gdn = build_delta_net(q, k, value, g, b, state, il);
-                    state = ggml_reshape_4d(ctx0, ggml_cont(ctx0, res_gdn.second), d, d, h, 1);
+                    state = ggml_reshape_4d(ctx0, ggml_cont(ctx0, res_gdn.second), d, v, h, 1);
                     return res_gdn.first;
                 });
 

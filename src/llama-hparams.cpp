@@ -214,7 +214,7 @@ uint32_t llama_hparams::n_embd_r() const {
     }
 
     if (ssm_householder_count > 0) {
-        // nemochonk: one q and ssm_householder_count (k, v) pairs per token
+        // nemochonk, dory2: one q and ssm_householder_count (k, v) pairs per token
         const uint32_t q = ssm_n_group * ssm_d_state;
         return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
     }
@@ -239,8 +239,8 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count > 0) {
-        // nemochonk: the values are padded to a square state
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        // nemochonk, dory2: [d_state, d_inner/n_head_v] per value head
+        return ssm_d_state * ssm_d_inner;
     }
 
     // corresponds to Mamba's ssm_states size

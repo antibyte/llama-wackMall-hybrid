@@ -5988,7 +5988,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_GATED_DELTA_NET:
-            return op->src[6] == nullptr;
+            return ggml_gated_delta_net_is_basic(op);
         case GGML_OP_SSM_CONV:
             return op->src[2] == nullptr && op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&

@@ -4447,7 +4447,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const int64_t       H         = src_v->ne[1];
     const int64_t       n_tokens  = src_v->ne[2];
     const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
+    const int64_t       D         = gdn->src[0]->ne[0] * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
 
@@ -8592,6 +8592,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #ifdef GGML_USE_MUSA
             return false;
 #else
+            if (op->src[6] == nullptr && !ggml_gated_delta_net_is_basic(op) &&
+                    ((op->src[0]->ne[0] != 64 && op->src[0]->ne[0] != 128) || op->src[2]->ne[0] % 16 != 0)) {
+                return false; // only in the kernel with four columns per warp
+            }
             return op->src[6] == nullptr ||
                 (ggml_get_op_params_i32(op, 0) == 1 &&
                  op->src[6]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[6]) &&

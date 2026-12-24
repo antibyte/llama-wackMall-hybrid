@@ -3770,6 +3770,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     if (model.arch == LLM_ARCH_DORY) {
         // The file stores one copy of the shared block. The graph repeats it.
         res = std::max<uint32_t>(1024u, 128u * model.hparams.n_layer());
+    } else if (model.arch == LLM_ARCH_DORY2) {
+        // as Dory, plus the loop conditioning of each layer
+        res = std::max<uint32_t>(1024u, 192u * model.hparams.n_layer());
     } else if (model.arch == LLM_ARCH_INKLING2) {
         // many small ops per layer (mixes, clips, convolutions, chunked attention); the looped layers reuse their tensors per pass
         res = std::max<uint32_t>(n_tokens * 48, 32u * model.n_tensors() * std::max<uint32_t>(1u, model.hparams.loop_n_pass));

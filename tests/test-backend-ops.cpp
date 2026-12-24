@@ -4640,6 +4640,78 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with a narrow state, interleaved q and k heads and several steps per token
+struct test_gated_delta_net_steps : public test_case {
+    const int64_t key_size;
+    const int64_t value_size;
+    const int64_t k_heads;
+    const int64_t v_repeat;
+    const int64_t n_seq_tokens;
+    const int64_t steps;
+    const int64_t n_seqs;
+    const bool    interleaved;
+    const bool    kda;
+    const int64_t K;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_STEPS";
+    }
+
+    // the outputs of the other steps may stay undefined
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR10(key_size, value_size, k_heads, v_repeat, n_seq_tokens, steps, n_seqs, interleaved, kda, K);
+    }
+
+    test_gated_delta_net_steps(int64_t key_size, int64_t value_size, int64_t k_heads, int64_t v_repeat, int64_t n_seq_tokens,
+            int64_t steps, int64_t n_seqs = 1, bool interleaved = true, bool kda = false, int64_t K = 1)
+        : key_size(key_size), value_size(value_size), k_heads(k_heads), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens),
+          steps(steps), n_seqs(n_seqs), interleaved(interleaved), kda(kda), K(K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t H = k_heads*v_repeat;
+        const int64_t T = n_seq_tokens*steps;
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, k_heads, T, n_seqs);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, k_heads, T, n_seqs);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, value_size, H, T, n_seqs);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kda ? key_size : 1, H, T, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, value_size, H, n_seqs);
+        ggml_set_name(g,    "g");
+        ggml_set_name(beta, "beta");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * res = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+        ggml_gated_delta_net_set_out_stride(res, steps);
+        ggml_gated_delta_net_set_interleaved(res, interleaved);
+
+        const size_t row = value_size*H*sizeof(float);
+        ggml_tensor * attn  = ggml_cont_1d(ctx, ggml_view_3d(ctx, res, value_size*H, n_seq_tokens, n_seqs, steps*row, T*row, (steps - 1)*row),
+                value_size*H*n_seq_tokens*n_seqs);
+        // with fewer steps than slots the older slots are not written
+        ggml_tensor * states = ggml_view_1d(ctx, res, std::min(K, T)*key_size*value_size*H*n_seqs, T*n_seqs*row);
+        ggml_tensor * out = ggml_concat(ctx, attn, states, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -5.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CONCAT(conv state, x) + GGML_OP_SSM_CONV + SILU, with the new conv state windows copied into a cache
 // (recurrent conv layers; the CUDA backend can fold the concat and the copies into the conv)
 struct test_ssm_conv_concat_state : public test_case {
@@ -10973,6 +11045,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,   8, 1, 1, false, false, /*K=*/3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  16, 2, 1, false, false, /*K=*/4));
 
+    // key size, value size, k heads, v heads per k head, tokens, steps, seqs, interleaved, kda, K
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  32, 8, 12,  1, 3));                       // Dory 2.0
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  32, 8, 12, 20, 3));
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  32, 4,  3,  5, 3, 2));
+    test_cases.emplace_back(new test_gated_delta_net_steps(128,  64, 8,  1,  7, 3, 1, false));             // NemoChonk
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  64, 4,  2,  6, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  64, 4,  2,  6, 2, 1, false, true));
+    test_cases.emplace_back(new test_gated_delta_net_steps(128,  16, 4,  2,  6, 1, 2, true,  true));
+    test_cases.emplace_back(new test_gated_delta_net_steps( 64,  32, 4,  2,  6, 1, 2, true,  false, 4));
+
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
     test_cases.emplace_back(new test_llama(2, true));
@@ -11370,6 +11452,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1)); // PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1024, 1)); // PP-1024
+    test_cases.emplace_back(new test_gated_delta_net_steps(64, 32, 8, 12, 512, 3)); // Dory 2.0 PP-512
+    test_cases.emplace_back(new test_gated_delta_net_steps(64, 32, 8, 12, 1, 3));
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256

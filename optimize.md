@@ -1,3 +1,35 @@
+# Dory 2.0 4B: neue Architektur, Delta-Net-Kernel mit vier Spalten je Warp, vom 2026-12-24
+
+Ryzen 7 4800H, GTX 1660 Ti, Profil Performance. Datei: aus NVIDIAs BF16 selbst auf Q6_K gebracht (3,2 GiB). 14 Eingabeschichten, 24 gemeinsame Schichten mit `num_loops` Durchlaeufen (Standard hier 2), 14 Ausgabeschichten. Port von llama.cpp PR 32766.
+
+| Pruefung | Ergebnis |
+|---|---|
+| BF16 gegen den unveraenderten PR, CPU, 1 / 2 / 4 Schleifen | KLD 0,00006 / 0,00007 / 0,00008 |
+| Q6_K auf der GPU gegen BF16, 2 Schleifen | KLD 0,0048 |
+| Deutsche Aufgaben, Werkzeug-Szenarien (je ein Lauf) | 7/8, 15/18 |
+| Grafikspeicher, `per_loop` | 48k 4918 MiB, 64k 5510 MiB, 72k zu gross |
+| Grafikspeicher, `last_loop` | 64k 4742 MiB, 96k 5542 MiB, 112k zu gross |
+
+| 2 Schleifen, Q6_K, greedy | Eingabe 4,3k | Eingabe 11,7k | Antwort kurz | nach 4,3k | nach 11,7k |
+|---|---|---|---|---|---|
+| Fassung wie im PR | 442 | 422 | 38,0 | 36,3 | 33,2 |
+| Neuer Delta-Net-Weg, feste Schleifenwerte | 623 | 583 | 43,9 | 41,7 | 37,7 |
+| dazu die Fusionen aus dem Rezept von ling-tiny | 628 | 588 | 46,2 | 43,6 | 39,3 |
+
+Der Text ist in allen drei Zeilen gleich.
+
+- **Schmaler Zustand:** `ggml_gated_delta_net` nimmt jetzt Zustaende mit S_k x S_v an. Der PR fuellt die Werte auf S_k auf, bei Dory 2 (64 x 32) und NemoChonk (128 x 64) rechnet das doppelt so viele Spalten wie noetig.
+- **`ggml_gated_delta_net_set_out_stride(n)`:** Modelle mit mehreren Householder-Schritten je Token lesen nur die Ausgabe des letzten Schritts, die anderen werden nicht mehr berechnet.
+- **`ggml_gated_delta_net_set_interleaved`:** benachbarte v-Koepfe teilen sich einen q- und k-Kopf. Damit entfaellt das Wiederholen von q und k im Graphen.
+- **`GGML_CUDA_GDN_SEGMENTS`** (Standard 1): vier Spalten je Warp, Zugriffe als float4. 0 nimmt fuer quadratische Zustaende den alten Kernel. Schmale Zustaende und `interleaved` laufen nur im neuen Kernel und auf der CPU, die anderen Backends lehnen sie ab.
+- **NemoChonk** nutzt denselben Weg: Eingabe 4,0k Tokens 62 -> 112 Tokens/s (zwei Durchgaenge im Wechsel, gleiche Lesemenge von der SSD), Antwort gleich schnell. Die Wahrscheinlichkeiten schwanken in beiden Builds gleich stark mit dem Hot-Set. Ueber agollm: 112 Tokens/s bei 3,8k und 122 bei 22,9k (vorher 63 und 68), drei von drei Angaben gefunden.
+- **`LLAMA_DORY2_STATIC_COND`** (Standard 1): die Schleifenwerte haengen nur von der Schleifennummer ab und werden beim Laden einmal berechnet, Antwort +12 %. Mit LoRA rechnet der Graph sie weiter selbst.
+- **Was die Antwort begrenzt:** 17,2 von 22,6 ms je Token sind Matrix-Vektor-Produkte, 76 Schichtdurchlaeufe lesen rund 5 GB je Token. Das ist die Speicherbandbreite der Karte.
+- **3 Schleifen:** 35,6 statt 46,2 Tokens/s, Eingabe 475 statt 628. NVIDIA empfiehlt 2.
+- **Lange Texte, fuenf Angaben, ohne Denken:** 58k Tokens 5/5 in beiden Modi, wenn jede Frage fuer sich steht. Als Folgefragen bei 40k 14/15 (`per_loop`) und 13/15 (`last_loop`), bei 58k 2/5 und 5/5. Ohne Zwischenspeicher kommt dieselbe falsche Antwort, es liegt also nicht am Zwischenspeicher.
+- **Denkgrenze:** mit 4000 Tokens brach ein Werkzeug-Szenario im Denken ab, das Rezept nimmt 8192.
+- Der volle Lauf von `test-llama-archs` bricht bei `qwen4exp` ab, weil dem Testfall Werte fehlen. Einzeln scheitern ausserdem bailingmoe3, dory, inkling2, kolibri1, minicpm5_moe, minimax-m3 und sensenova_loop, alle auch ohne diese Aenderungen.
+
 # NemoChonk-Nano-95B (Mistral 5 Nano Preview): neue Architektur, vom 2026-12-23
 
 Ryzen 7 4800H, GTX 1660 Ti, 30 GB RAM, Profil Performance. Datei: unsloth UD-Q3_K_XL, 46,5 GiB, groesser als der RAM. 95B Parameter, 6,7B aktiv: 32 Delta-Net-Schichten mit drei Householder-Schritten je Token, 8 Schichten mit Sparse Attention, 28 latente MoE-Schichten (512 Experten, 10 aktiv, ohne Gate-Matrix). Nur Text, kein MTP.

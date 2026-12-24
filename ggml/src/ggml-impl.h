@@ -155,6 +155,11 @@ static int32_t ggml_get_op_params_i32(const struct ggml_tensor * tensor, uint32_
     return ((const int32_t *)(tensor->op_params))[i];
 }
 
+// GATED_DELTA_NET as a chain with a square state and tiled q and k heads, all that most backends have
+static inline bool ggml_gated_delta_net_is_basic(const struct ggml_tensor * op) {
+    return op->src[6] == NULL && op->src[0]->ne[0] == op->src[2]->ne[0] && ggml_get_op_params_i32(op, 2) == 0;
+}
+
 static float ggml_get_op_params_f32(const struct ggml_tensor * tensor, uint32_t i) {
     assert(i < GGML_MAX_OP_PARAMS / sizeof(float));
     return ((const float *)(tensor->op_params))[i];

@@ -198,7 +198,7 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
-    uint32_t ssm_householder_count = 0; // nemochonk: delta-net updates per token, 0 = one
+    uint32_t ssm_householder_count = 0; // nemochonk, dory2: delta-net updates per token, 0 = one
     float    ssm_decay_min = 0.0f;      // nemochonk: < 0 clamps the log decay from below
 
     // for Kimi Linear / BailingMoE3 KDA

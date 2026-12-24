@@ -4187,7 +4187,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             break;
 
         case GGML_OP_GATED_DELTA_NET:
-            supp = op->src[6] == nullptr && ggml_hexagon_supported_gated_delta_net(sess, op);
+            supp = ggml_gated_delta_net_is_basic(op) && ggml_hexagon_supported_gated_delta_net(sess, op);
             break;
 
         case GGML_OP_CUMSUM:

@@ -18088,7 +18088,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             return true; // all inputs are contiguous, see ggml.c
         case GGML_OP_GATED_DELTA_NET:
             {
-                if (op->src[6] != nullptr) {
+                if (!ggml_gated_delta_net_is_basic(op)) {
                     return false;
                 }
                 const uint32_t S_v = op->src[2]->ne[0];

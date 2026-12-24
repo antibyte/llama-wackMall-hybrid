@@ -24,6 +24,10 @@ struct llm_build_mamba_base : public llm_graph_context {
 struct llm_build_delta_net_base : public llm_graph_context {
     llm_build_delta_net_base(const llm_graph_params & params);
 
+    // see ggml_gated_delta_net_set_out_stride and ggml_gated_delta_net_set_interleaved
+    int32_t gdn_out_stride  = 1;
+    bool    gdn_interleaved = false;
+
     virtual ~llm_build_delta_net_base() = default;
 
     // returns pair of output and new state
@@ -46,7 +50,7 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * s,
                 int           il);
 
-    // use the ggml_gated_delta_net fused operator (K=1; state has shape [S_v, S_v, H_v, n_seqs])
+    // use the ggml_gated_delta_net fused operator (K=1; state has shape [S_k, S_v, H_v, n_seqs])
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_fused(
                 ggml_tensor * q,
                 ggml_tensor * k,
@@ -77,7 +81,7 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int                  il);
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
-    // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
+    // s: (head_k_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
     ggml_tensor * build_recurrent_attn(
             llm_graph_input_rs * inp,
             ggml_tensor *        ssm_states_all,
@@ -461,6 +465,87 @@ struct llama_model_dory : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llama_model_dory & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_dory2 : public llama_model_base {
+    llama_model_dory2(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    bool load_tensors(llama_model_loader & ml) override;
+
+    struct linear {
+        ggml_tensor * weight = nullptr;
+        ggml_tensor * bias   = nullptr;
+    };
+
+    // layers from the shared block on: scale, shift and output gate of the layer input, gated low-rank adapter
+    struct conditioning {
+        linear gamma;
+        linear beta;
+        linear gate;
+        linear adapter_gate;
+        ggml_tensor * adapter_up   = nullptr;
+        ggml_tensor * adapter_down = nullptr;
+    };
+
+    // what the condition of a loop makes of these weights: constant for a loop count
+    struct layer_values {
+        ggml_tensor * norm    = nullptr; // input norm * (1 + gamma)
+        ggml_tensor * shift   = nullptr;
+        ggml_tensor * gate    = nullptr; // 1 + gate
+        ggml_tensor * adapter = nullptr;
+    };
+    struct loop_values {
+        ggml_tensor * norm  = nullptr;   // entry norm * (1 + gamma), from the second loop on
+        ggml_tensor * shift = nullptr;
+        ggml_tensor * mix   = nullptr;
+        ggml_tensor * step  = nullptr;   // softplus(state_alpha) * exit gate
+    };
+
+    uint32_t n_input = 0;
+    uint32_t n_recurrent = 0;
+    uint32_t n_output = 0;
+    uint32_t n_loops = 0;
+    uint32_t n_cond = 0;
+    uint32_t max_loops = 0;
+    uint32_t adapter_rank = 0;
+    bool     input_mixing = false;
+    std::string pattern;
+    std::vector<uint32_t> physical;
+    std::vector<uint32_t> cache_layer;
+    std::vector<conditioning> cond;
+
+    linear cond_up;
+    linear cond_down;
+    linear entry_gamma;
+    linear entry_beta;
+    linear exit_gate;
+    linear input_mix;
+    linear state_update;
+    ggml_tensor * entry_norm  = nullptr;
+    ggml_tensor * state_alpha = nullptr;
+
+    // computed once after loading (LLAMA_DORY2_STATIC_COND, default 1), empty: computed in every graph
+    std::vector<layer_values> static_layers;
+    std::vector<loop_values>  static_loops;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> static_bufs;
+
+    void build_static_values();
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llama_model_dory2 & model, const llm_graph_params & params);
+
+        ggml_tensor * build_linear(const linear & l, ggml_tensor * cur);
+        ggml_tensor * build_condition(uint32_t loop);
+        layer_values  build_layer_values(ggml_tensor * condition, int il);
+        loop_values   build_loop_values(ggml_tensor * condition, uint32_t loop);
+        ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, const layer_values & val, int il);
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
+
+        const llama_model_dory2 & model;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

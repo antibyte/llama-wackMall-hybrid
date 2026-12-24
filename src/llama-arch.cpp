@@ -153,6 +153,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_MELLUM,           "mellum"           },
     { LLM_ARCH_NANBEIGE,         "nanbeige"         },
     { LLM_ARCH_DORY,             "dory"             },
+    { LLM_ARCH_DORY2,            "dory2"            },
     { LLM_ARCH_FLINT,            "flint"            },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
@@ -239,6 +240,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_OUTPUT_LAYER_COUNT,                "%s.output_layer_count"                },
     { LLM_KV_RECURRENT_KV_CACHE_MODE,           "%s.recurrent_kv_cache_mode"           },
     { LLM_KV_LAYER_PATTERN,                     "%s.layer_pattern"                     },
+    { LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE,     "%s.loop_conditioning.hidden_size"     },
+    { LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,       "%s.loop_conditioning.max_loops"       },
+    { LLM_KV_LOOP_ADAPTER_RANK,                 "%s.loop_adapter_rank"                 },
+    { LLM_KV_LOOP_INPUT_MIXING,                 "%s.loop_input_mixing"                 },
     { LLM_KV_ROPE_PROFILE,                      "%s.rope.profile"                      },
     { LLM_KV_ROPE_FREQ_BASE_2,                  "%s.rope.freq_base_2"                  },
     { LLM_KV_INIT_STD,                          "%s.init_std"                          },
@@ -339,6 +344,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_MHC_LAYER_KINDS,    "%s.mhc.layer_kinds"    },
     { LLM_KV_SSM_DT_B_C_RMS,     "%s.ssm.dt_b_c_rms"     },
     { LLM_KV_SSM_DECAY_MIN,      "%s.ssm.decay_min"      },
+    { LLM_KV_SSM_HOUSEHOLDER_COUNT, "%s.ssm.householder_count" },
 
     { LLM_KV_KDA_HEAD_DIM,         "%s.kda.head_dim"         },
     { LLM_KV_KDA_SAFE_GATE,        "%s.kda.safe_gate"        },
@@ -517,6 +523,21 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_LOOP_MLP_FORGET, "blk.%d.loop_mlp_forget" },
     { LLM_TENSOR_LOOP_RES_QUERY, "loop_res_query" },
     { LLM_TENSOR_LOOP_KV_RES_QUERY, "loop_kv_res_query" },
+    { LLM_TENSOR_LOOP_COND_UP, "loop_cond_up" },
+    { LLM_TENSOR_LOOP_COND_DOWN, "loop_cond_down" },
+    { LLM_TENSOR_LOOP_ENTRY_NORM, "loop_entry_norm" },
+    { LLM_TENSOR_LOOP_ENTRY_GAMMA, "loop_entry_gamma" },
+    { LLM_TENSOR_LOOP_ENTRY_BETA, "loop_entry_beta" },
+    { LLM_TENSOR_LOOP_EXIT_GATE, "loop_exit_gate" },
+    { LLM_TENSOR_LOOP_INPUT_MIX, "loop_input_mix" },
+    { LLM_TENSOR_STATE_UPDATE, "state_update" },
+    { LLM_TENSOR_STATE_ALPHA, "state_alpha" },
+    { LLM_TENSOR_LOOP_GAMMA, "blk.%d.loop_gamma" },
+    { LLM_TENSOR_LOOP_BETA, "blk.%d.loop_beta" },
+    { LLM_TENSOR_LOOP_GATE, "blk.%d.loop_gate" },
+    { LLM_TENSOR_LOOP_ADAPTER_GATE, "blk.%d.loop_adapter_gate" },
+    { LLM_TENSOR_LOOP_ADAPTER_UP, "blk.%d.loop_adapter_up" },
+    { LLM_TENSOR_LOOP_ADAPTER_DOWN, "blk.%d.loop_adapter_down" },
     { LLM_TENSOR_FFN_POST_NORM,                          "blk.%d.post_ffw_norm" },
     { LLM_TENSOR_FFN_POST_NORM_1,                        "blk.%d.post_ffw_norm_1" },
     { LLM_TENSOR_FFN_POST_NORM_2,                        "blk.%d.post_ffw_norm_2" },
@@ -844,6 +865,21 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_LOOP_MLP_FORGET, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_RES_QUERY, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_KV_RES_QUERY, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_COND_UP, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_COND_DOWN, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_ENTRY_NORM, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_LOOP_ENTRY_GAMMA, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_ENTRY_BETA, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_EXIT_GATE, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_INPUT_MIX, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_STATE_UPDATE, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_STATE_ALPHA, {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL}},
+    {LLM_TENSOR_LOOP_GAMMA, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_BETA, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_GATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_ADAPTER_GATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_ADAPTER_UP, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_ADAPTER_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_GATE,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_DOWN,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_UP,                     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1206,6 +1242,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_SENSENOVA_LOOP:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_DORY2:
             return true;
         default:
             return false;
@@ -1268,6 +1305,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_DORY2:
             return false;
         default:
             return true;

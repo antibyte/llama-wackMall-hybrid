@@ -113,6 +113,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_NEMOCHONK) {
         n_layer = 4; // delta-net + dense, sparse attention + MoE, delta-net + MoE, delta-net alone
+    } else if (arch == LLM_ARCH_DORY2) {
+        n_layer = 5; // delta-net, shared delta-net + attention + MLP, MLP
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
     }
@@ -259,6 +261,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_SSM_INNER_SIZE,             n_head*64);
         ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(3));
         ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,          "score");
+    }
+    if (arch == LLM_ARCH_DORY2) {
+        ms.add_kv(LLM_KV_INPUT_LAYER_COUNT,             uint32_t(1));
+        ms.add_kv(LLM_KV_RECURRENT_LAYER_COUNT,         uint32_t(3));
+        ms.add_kv(LLM_KV_OUTPUT_LAYER_COUNT,            uint32_t(1));
+        ms.add_kv(LLM_KV_NUM_LOOPS,                     uint32_t(2));
+        ms.add_kv(LLM_KV_LAYER_PATTERN,                 "MM*--");
+        ms.add_kv(LLM_KV_RECURRENT_KV_CACHE_MODE,       "per_loop");
+        ms.add_kv(LLM_KV_LOOP_CONDITIONING_HIDDEN_SIZE, uint32_t(16));
+        ms.add_kv(LLM_KV_LOOP_CONDITIONING_MAX_LOOPS,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_ADAPTER_RANK,             uint32_t(8));
+        ms.add_kv(LLM_KV_LOOP_INPUT_MIXING,             true);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,                uint32_t(256));
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE,                uint32_t(64));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,            uint32_t(8));
+        ms.add_kv(LLM_KV_SSM_HOUSEHOLDER_COUNT,         uint32_t(3));
     }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
