@@ -94,6 +94,19 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int                  il);
 };
 
+// shared by LFM2 and LFM3
+struct llm_build_lfm_base : public llm_graph_context {
+    const llama_model & model;
+
+    llm_build_lfm_base(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params), model(model) {}
+
+    virtual ~llm_build_lfm_base() = default;
+
+    ggml_tensor * build_lfm_shortconv(ggml_tensor * cur, const llama_memory_recurrent_context * mctx_cur, llm_graph_input_rs * inp_recr, int il);
+
+    ggml_tensor * build_lfm_dense_ffn(ggml_tensor * cur, int il);
+};
+
 struct llm_build_rwkv6_base : public llm_graph_context {
     const llama_model & model;
 
@@ -2116,7 +2129,7 @@ struct llama_model_lfm2 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
 
     template <bool iswa>
-    struct graph : public llm_graph_context {
+    struct graph : public llm_build_lfm_base {
         graph(const llama_model & model, const llm_graph_params & params);
     };
 
@@ -2131,6 +2144,19 @@ struct llama_model_lfm2moe : public llama_model_base {
 
     template <bool iswa>
     using graph = llama_model_lfm2::graph<iswa>;
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
+struct llama_model_lfm3 : public llama_model_base {
+    llama_model_lfm3(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_lfm_base {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };

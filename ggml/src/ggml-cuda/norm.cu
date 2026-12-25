@@ -217,18 +217,14 @@ static __global__ void rms_norm_row_f32(const float * x, const float * add_b, fl
         dst[col] = yi;
         if constexpr (do_q8_1) {
             block_q8_1 * y = (block_q8_1 *) q8_1 + (int64_t) row*(ncols / QK8_1);
-            float amax = fabsf(yi);
-            float qsum = yi;
-
-            amax = warp_reduce_max<QK8_1>(amax);
-            qsum = warp_reduce_sum<QK8_1>(qsum);
-
-            const float  d = amax / 127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(yi / d);
+            const float  amax = warp_reduce_max<QK8_1>(fabsf(yi));
+            const float  d    = amax / 127.0f;
+            const int8_t q    = amax == 0.0f ? 0 : roundf(yi / d);
+            const int    qsum = warp_reduce_sum<QK8_1>((int) q);
 
             y[col / QK8_1].qs[col % QK8_1] = q;
             if (col % QK8_1 == 0) {
-                y[col / QK8_1].ds = make_half2(d, qsum);
+                y[col / QK8_1].ds = make_half2(d, d * qsum);
             }
         }
     }

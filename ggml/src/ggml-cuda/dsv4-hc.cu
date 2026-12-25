@@ -356,15 +356,14 @@ static __global__ void scale_silu_f32(const float * x, float * scaled, float * s
                 }
             }
         }
-        const float amax = warp_reduce_max<QK8_1>(fabsf(s));
-        const float qsum = warp_reduce_sum<QK8_1>(s);
-
-        const float  d = amax / 127.0f;
-        const int8_t q = amax == 0.0f ? 0 : roundf(s / d);
+        const float  amax = warp_reduce_max<QK8_1>(fabsf(s));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = amax == 0.0f ? 0 : roundf(s / d);
+        const int    qsum = warp_reduce_sum<QK8_1>((int) q);
 
         y[col / QK8_1].qs[col % QK8_1] = q;
         if (col % QK8_1 == 0) {
-            y[col / QK8_1].ds = make_half2(d, qsum);
+            y[col / QK8_1].ds = make_half2(d, d * qsum);
         }
     }
     GGML_UNUSED_VARS(q8_1, ncols_pad);

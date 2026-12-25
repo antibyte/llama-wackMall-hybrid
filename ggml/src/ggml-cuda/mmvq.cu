@@ -2075,16 +2075,16 @@ static __global__ void mul_mat_vec_q6_K_narrow(
     const int tid  = threadIdx.x;
 
     const auto quantize = [&](const float xi, block_q8_1 & b, const bool with_sum) {
-        float sum = 0.0f;
-        if (with_sum) {
-            sum = warp_reduce_sum<QK8_1>(xi);
-        }
         const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
         const float  d    = amax / 127.0f;
         const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+        int sum = 0;
+        if (with_sum) {
+            sum = warp_reduce_sum<QK8_1>((int) q);
+        }
         b.qs[tid] = q;
         if (tid == 0) {
-            b.ds = make_half2(d, sum);
+            b.ds = make_half2(d, d * sum);
         }
     };
 

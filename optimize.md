@@ -1,3 +1,24 @@
+# LFM3-1.7B mit DFlash2: 138 -> 189 Tokens/s, und ein Rundungsfehler auf der GPU, vom 2026-12-25
+
+Ryzen 7 4800H, GTX 1660 Ti (Speicher 6000 MHz), Profil Performance. LFM3-1.7B-QAD-Q4_0, Drafter Q8_0, Denken an, 16k Kontext, zehn Aufgaben mit je 300 Tokens. Original: llama.cpp v1.2.0, dort mit vier Entwurfstokens (sein bester Wert). Fork: drei Entwurfstokens, je zwei Durchgaenge.
+
+| Tokens/s | Original | Original + Drafter | Fork | Fork + Drafter |
+|---|---:|---:|---:|---:|
+| Temperatur 0,1, Strafe 1,1 (Vorgabe des Herstellers) | 138 | 134 | 141 | 189 |
+| Temperatur 0,1 ohne Strafe | 151 | 158 | 160 | 236 |
+| Temperatur 1,0 ohne Strafe | 151 | 139 | 159 | 211 |
+| Antwort nach 6k / 15k Tokens | 136 / 121 | 147 / 118 | 152 / 142 | 239 / 220 |
+| Eingabe 6k / 15k | 667 / 586 | 651 / 575 | 2430 / 2095 | 2085 / 1844 |
+| vier Anfragen gleichzeitig (Summe, Strafe 1,1) | 254 | | 275 | 221 |
+
+- **Modell:** `src/models/lfm3.cpp`. Faltung und FFN teilt es sich mit LFM2 (`src/models/lfm-base.cpp`), dessen Graph gleich bleibt. Der CUDA-Kernel der Faltung kann jetzt auch Breite 7. Nicht dabei: die Entscheidungsmodelle (d1), Bild, Ton und der Konverter.
+- **Schalter:** die aus dem Rezept `lfm2.5-1.2b` (`GGML_CUDA_CONV_CONCAT_FUSION`, `GGML_CUDA_Q8_1_REUSE` mit vier Plaetzen, `GGML_CUDA_MMVQ_EPI_*`, `GGML_CUDA_NORM_*` und so weiter). +2,7 % ohne, +3,7 % mit Drafter, gleicher Text.
+- **Entwurfslaenge:** 2 / 3 / 4 / 5 / 6 / 7 / 8 Tokens geben 234 / 257 / 243 / 238 / 224 / 216 / 150 Tokens/s (drei Aufgaben, ohne Strafe). Ab acht Entwurfstokens nimmt das Produkt den Weg fuer grosse Bloecke, die Empfehlung des Herstellers (15) lohnt hier nicht.
+- **Vier Anfragen gleichzeitig:** der Drafter bremst, das Buendeln der Anfragen bringt mehr.
+- **Rundungsfehler behoben (alle Modelle auf der GPU):** Kernel mit vorzeichenlosen Gewichten (Q4_0, Q4_K, Q5_K, Q2_K) ziehen die Summe der Eingabe wieder ab. Der Fork nahm die Summe der ungerundeten Werte, das Produkt rechnet aber mit gerundeten. Upstream hat das am 2026-11-03 behoben (#31247), im Fork steckte es an fuenf Stellen: `quantize_q8_1`, `quantize_mmq_q8_1`, die Norm mit q8_1-Kopie, der schmale Matvec und die Hyper-Connections. Mittlere KLD von LFM3 gegen das Original auf der GPU 0,0085 -> 0,0017 (Original CPU gegen GPU: 0,0012). LFM2.5-1.2B Q4_K_M gegen die CPU 0,0048 -> 0,0027 (Original: 0,0028). Kein Tempoverlust (LFM2.5 277 -> 277). Texte bei Temperatur 0 aendern sich dadurch bei allen diesen Modellen leicht.
+- **Funktion ueber den Server, mit und ohne Drafter:** Werkzeuge 4/4, JSON nach Schema richtig, Angabe in 14k Tokens gefunden, Folgefragen lesen nur 20 neue Tokens. Der Text mit Drafter weicht nur ab, wo zwei Woerter fast gleich wahrscheinlich sind (Abstand hoechstens 2,2 Prozentpunkte).
+- **Fallstrick:** LFM3-Dateien bringen die Strafe 1,1 mit, auch fuer Temperatur 0. Sie kostet 11 % (160 -> 141).
+
 # Dory 2.0 4B: Antwort von 46 auf 53 Tokens/s, 516 statt 1621 Kernel je Token, vom 2026-12-24
 
 Ryzen 7 4800H, GTX 1660 Ti (Speicher 6000 MHz), Profil Performance. Q6_K, 2 Schleifen, 64k Kontext, Wortauswahl mit Temperatur 1,0. Alter und neuer Build im Wechsel, je zwei Durchgaenge.

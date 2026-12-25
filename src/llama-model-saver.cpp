@@ -276,12 +276,13 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
     // add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,  ???);
+    if (model->arch == LLM_ARCH_FLINT || model->arch == LLM_ARCH_LFM3) {
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN,
+                std::vector<uint32_t>(hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + hparams.n_layer()), false);
+    }
     if (model->arch == LLM_ARCH_FLINT) {
-        const uint32_t n_layer = hparams.n_layer();
-        std::vector<uint32_t> swa(hparams.is_swa_impl.begin(), hparams.is_swa_impl.begin() + n_layer);
-        std::vector<uint32_t> rope(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + n_layer);
-        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, swa, false);
-        add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, rope, false);
+        add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,
+                std::vector<uint32_t>(hparams.rope_pattern.begin(), hparams.rope_pattern.begin() + hparams.n_layer()), false);
     }
     add_kv(LLM_KV_ATTENTION_SCALE,                   hparams.f_attention_scale);
     add_kv(LLM_KV_ATTENTION_OUTPUT_SCALE,            hparams.f_attn_out_scale);
