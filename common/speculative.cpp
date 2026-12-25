@@ -960,6 +960,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool combined_graph = false;
 
+    // LLAMA_SPEC_DFLASH_CHAIN_P_MIN (default 0): a draft ends before the token that takes the product of its
+    // probabilities below this value, so only confident drafts pay for the wider verify batches up to n_max.
+    // The first token (and the first n_min) keep the p_min rule.
+    float chain_p_min = 0.0f;
+
     // DDTree mode (env LLAMA_DFLASH_DDTREE=1).
     // Extract exact per-position top-K log-probabilities, build a best-first
     // tree, and emit the top-1 chain.
@@ -1153,6 +1158,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+        if (const char * v = std::getenv("LLAMA_SPEC_DFLASH_CHAIN_P_MIN")) {
+            chain_p_min = (float) std::atof(v);
+        }
         // Stock DFlash is bidirectional (non-causal). JetSpec causal heads set
         // dflash.causal_head=true in GGUF, or LLAMA_DFLASH_CAUSAL=1 overrides.
         bool dflash_causal = false;
@@ -1165,7 +1173,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         llama_set_causal_attn(ctx_dft, dflash_causal);
-        LOG_INF("%s: DFlash draft causal_attn = %d\n", __func__, (int) dflash_causal);
+        LOG_INF("%s: DFlash draft causal_attn = %d, chain_p_min = %.2f\n", __func__, (int) dflash_causal, chain_p_min);
 
         combined_graph = llama_attach_dflash(ctx_tgt, ctx_dft);
     }
@@ -1197,6 +1205,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         llama_batch_free(batch);
         llama_batch_free(batch_inject);
+    }
+
+    // true if chain_p_min ends a draft of n_kept tokens before the next one, which takes the product to p_chain
+    bool chain_ends(int32_t n_kept, float p_chain) const {
+        return n_kept >= std::max(1, params.n_min) && p_chain < chain_p_min;
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1511,6 +1524,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // scores given each candidate of the previous position (any row for the anchor)
                 const int32_t K = selector_top_k;
                 int32_t pred = 0;
+                float p_chain = 1.0f;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     const float * row = llama_get_embeddings_nextn_ith(ctx_dft, beg + i);
                     if (t_after_first_sample < 0) {
@@ -1525,7 +1539,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     // softmax of the scores at the argmax
                     float p = 1.0f;
-                    if (params.p_min > 0.0f) {
+                    if (params.p_min > 0.0f || chain_p_min > 0.0f) {
                         float sum = 0.0f;
                         for (int32_t k = 0; k < K; ++k) {
                             sum += std::exp(scores[k] - scores[pred]);
@@ -1538,7 +1552,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     LOG_DBG(" - seq_id %d, dflash2 pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, i - 1, id, p, common_token_to_piece(ctx_dft, id).c_str());
 
-                    if (!common_spec_dflash_keep_draft_token((int32_t) result.size(), params.n_min, p, params.p_min)) {
+                    p_chain *= p;
+                    if (!common_spec_dflash_keep_draft_token((int32_t) result.size(), params.n_min, p, params.p_min) ||
+                            chain_ends((int32_t) result.size(), p_chain)) {
                         break;
                     }
 
@@ -1623,7 +1639,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         __func__, (int) seq_id, L, K, budget, tree.n_nodes, result.size());
                 ddtree_last[(size_t) seq_id] = std::move(tree);
             } else {
-                // Classic chain: p_min on the first n_min tokens, then fill n_max.
+                // Classic chain: p_min on the first n_min tokens, then fill n_max or up to chain_p_min.
+                float p_chain = 1.0f;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
                     common_sampler_sample(smpl, ctx_dft, beg + i, true);
                     if (t_after_first_sample < 0) {
@@ -1640,8 +1657,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const llama_token id = cur_p->data[0].id;
 
+                    p_chain *= cur_p->data[0].p;
                     if (!common_spec_dflash_keep_draft_token(
-                            (int32_t) result.size(), params.n_min, cur_p->data[0].p, params.p_min)) {
+                            (int32_t) result.size(), params.n_min, cur_p->data[0].p, params.p_min) ||
+                            chain_ends((int32_t) result.size(), p_chain)) {
                         break;
                     }
 

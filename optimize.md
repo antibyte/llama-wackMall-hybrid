@@ -1,3 +1,24 @@
+# DFlash-Entwuerfe enden bei geringer Sicherheit: Qwen3.6 +5 %, Clover +4 %, vom 2026-12-25
+
+Anlass war NeuralSplice (Entwurfslaenge pro Runde aus Kosten und Trefferquote). Dabei fiel auf: `LLAMA_DFLASH_ADAPTIVE=1` schaltet sich ab, sobald `ngram-mod` mitlaeuft, also in den Rezepten Qwen3.6, Macaq und Clover seit dem 2026-10-27.
+
+- **Zeitfenster-Regler mit ngram-mod: kein Gewinn.** Testweise so geaendert, dass er nur die DFlash-Entwuerfe begrenzt und Kopier-Runden nicht misst. Qwen3.6 fest 4: 48,6 / 49,5 t/s, geregelt 49,2 / 49,0. 32 Token je Laenge sind zu wenig, dieselbe Aufgabe wurde in zwei Laeufen verschieden eingestuft. Nicht uebernommen.
+- **Kosten je Runde** (Qwen3.6, Clover aehnlich): 0 bis 4 Entwurfstoken 31 / 43 / 50 / 59 / 64 ms. Wechselnde Laengen kosten nichts extra.
+- **Die Wahrscheinlichkeit des Entwurfsmodells stimmt.** Qwen3.6, 1622 Positionen: unter 0,3 treffen 16 %, 0,5-0,7 51 %, 0,85-0,95 92 %, ueber 0,99 100 %. Bisher zaehlte sie nur beim ersten Token, danach wurde immer bis `n_max` aufgefuellt.
+- **`LLAMA_SPEC_DFLASH_CHAIN_P_MIN` (Default 0 = aus):** Der Entwurf endet vor dem Token, mit dem das Produkt der Wahrscheinlichkeiten unter den Wert faellt.
+
+Rezept auf eigenem Port, sechs Aufgaben (Prosa, Erklaerung, Python, HTML, Datei bearbeiten, Denken) zu 450 Token, je zwei Laeufe in gespiegelter Reihenfolge, Profil Performance:
+
+| Modell | ohne | mit | Wert |
+|---|---:|---:|---|
+| Qwen3.6 hybrid, greedy | 47,95 | 50,24 (+4,8 %) | 0,5, n_max 4 |
+| Qwen3.6 hybrid, Temperatur 0,7 | 46,37 | 48,96 (+5,6 %) | 0,5, n_max 4 |
+| Clover | 44,23 | 45,82 (+3,6 %) | 0,5, n_max 4 |
+| Qwen3.6 Macaq | 48,17 | 48,26 (+0,2 %) | 0,5, n_max 4 |
+| LFM3-1.7B (DFlash2) | 185,3 | 188,5 (+1,7 %) | 0,4, n_max 3 |
+
+Laengere Entwuerfe lohnen auch mit der Regel nicht: Qwen3.6 mit n_max 6 48,28 und mit n_max 8 45,39 t/s, LFM3 mit n_max 5 187,8 t/s.
+
 # LFM3-1.7B mit DFlash2: 138 -> 189 Tokens/s, und ein Rundungsfehler auf der GPU, vom 2026-12-25
 
 Ryzen 7 4800H, GTX 1660 Ti (Speicher 6000 MHz), Profil Performance. LFM3-1.7B-QAD-Q4_0, Drafter Q8_0, Denken an, 16k Kontext, zehn Aufgaben mit je 300 Tokens. Original: llama.cpp v1.2.0, dort mit vier Entwurfstokens (sein bester Wert). Fork: drei Entwurfstokens, je zwei Durchgaenge.

@@ -617,6 +617,10 @@ The [performance review](docs/performance-review-20260929.md) records the compar
 
 `LLAMA_DFLASH_ADAPTIVE=1` enables a default-off server experiment for one slot with classic DFlash. It compares wall time per emitted token for draft limits two and up to four, probes each limit for 32 tokens, and holds its choice for 256 tokens with 5% hysteresis. Model block size, draft batch capacity, and the configured maximum still apply. Context shifts and clipped draft limits discard incomplete measurement windows. Tree verification and mixed speculative methods are excluded. Gains depend on the prompt and context. The tested `start1660.sh` preset opts in with `DFLASH_ADAPTIVE=1`; set it to 0 in that script to restore a fixed draft limit.
 
+### DFlash drafts that end at low confidence
+
+`LLAMA_SPEC_DFLASH_CHAIN_P_MIN` (default 0, off) ends a DFlash or DFlash2 draft before the token that takes the product of its token probabilities below the given value. The first token keeps the `--spec-draft-p-min` rule. It works together with n-gram drafts, which `LLAMA_DFLASH_ADAPTIVE` does not. Measured on a GTX 1660 Ti with 0.5 and `n_max` 4: Qwen3.6-35B-A3B +4.8 % decode speed (greedy) and +5.6 % (temperature 0.7), Clover-35B-A3B +3.6 %.
+
 ### Experimental Q8_0 three-column MMVQ geometry
 
 Node-level Nsight Systems profiling of the MTP-2 decode window identified the
