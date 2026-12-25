@@ -29,9 +29,15 @@ Bis auf `GGML_CUDA_FA_VEC_GQA` aendert nichts davon das Ergebnis: die fuenf best
 - **NemoChonk** mit diesem Stand, je zwei Laeufe: Eingabe 3,9k 116 -> 118, Antwort 16,0 bis 20,8 -> 17,1 bis 20,8 Tokens/s.
 - **Verworfen:** Wortauswahl auf der GPU (51,1 gegen 51,8), eine Zeile je Block (44,2), q8_0 fuer den KV (nicht schneller als f16 mit `GGML_CUDA_FA_VEC_GQA`).
 
-## Defekte Speicherzelle auf dieser GTX 1660 Ti
+## Defekte Speicherzelle auf dieser GTX 1660 Ti, gesperrt am 2026-12-25
 
-Dieselbe Anfrage gab zu zufaelligen Zeiten eines von zwei Ergebnissen, auch im alten Build. Ursache ist eine Zelle im Grafikspeicher: in `blk.20.ffn_up.weight` wurde im Betrieb aus 0x95 ein 0x91. Ein Speichertest ohne Modell findet dasselbe Bit (1 -> 0, bei 1270 MiB der Belegung) als einzigen Fehler in 5,25 GB und 13 Mustern, bei normalem Takt. Beim Vergleich von Ausgaben deshalb mehrere frisch gestartete Server vergleichen.
+Dieselbe Anfrage gab zu zufaelligen Zeiten eines von zwei Ergebnissen, auch im alten Build. In `blk.20.ffn_up.weight` wurde im Betrieb aus 0x95 ein 0x91. Zweite Pruefung mit eigenem Speichertest, Speichertakt 6000 MHz, Offset 0:
+
+- **Eine Stelle:** Bit 2 eines Wortes verliert seine 1, sonst kein Fehler in 5,6 GB. Das passiert erst ab etwa 67 Grad, bei 58 bis 65 Grad nie, mit jedem Grad mehr oefter.
+- **Es ist der Speicher, nicht die Adresse im Programm:** liegen dieselben 2-MiB-Bloecke in anderer Reihenfolge, wandert der Fehler mit seinem Block mit (68 und 78 Fehler). Alle 146 standen auch beim Nachlesen durch die CPU noch falsch da.
+- **Physische Adresse 0x55e36a44:** alles belegen, den Fehler abwarten, nur diesen Block freigeben und den Treiber nach der neu freien Seite fragen.
+- **`GGML_CUDA_BAD_MEMORY=0x55e36a44`** (Standard leer, mehrere mit Komma): belegt vor der ersten CUDA-Anforderung die 64-KiB-Seite jeder Adresse ueber den NVIDIA-Kerneltreiber. CUDA selbst kann keine physische Seite waehlen, der Kerneltreiber erlaubt es auch ohne Root. Gilt fuer die erste Karte unter Linux. agollm haelt die Seite selbst, dort braucht kein Rezept den Schalter.
+- **Gegenprobe:** Speichertest im Wechsel, ohne Sperre 47 und 476 Fehler bei hoechstens 69 und 72 Grad, mit Sperre zweimal 0 bei 71 und 74 Grad. Dory 2, dieselbe Anfrage mehrmals mit den fuenf besten Wahrscheinlichkeiten von 200 Tokens: ohne Sperre AAAABBBBB, mit Sperre zwoelfmal A, unter agollm zehnmal A.
 
 # Dory 2.0 4B: neue Architektur, Delta-Net-Kernel mit vier Spalten je Warp, vom 2026-12-24
 
